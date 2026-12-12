@@ -17,6 +17,7 @@ import {
   Blobatar,
   Button,
   Codicon,
+  ConfirmDialog,
   Dialog,
   DialogContent,
   DialogHeader,
@@ -24,6 +25,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
   ErrorState,
@@ -62,7 +64,7 @@ const ROUTE = '/project-command-center'
 // the Desktop imports a copy from <hermes home>/desktop-plugins/, so a stale copy
 // and a stale tab look identical from the outside. Bump this line on every
 // change worth telling apart in a bug report.
-const PLUGIN_BUILD = 'board-motion-archived.2026-11-15T0620Z'
+const PLUGIN_BUILD = 'session-actions.2026-12-12T1900Z'
 // The SDK routes carry no params, so the detail page is its own path and reads
 // the selected project id out of an atom persisted in ctx.storage.
 const PROJECT_ROUTE = `${ROUTE}/project`
@@ -2706,6 +2708,23 @@ const S = {
     color: 'var(--ui-text-primary)',
     minWidth: 0
   },
+  // The card and its actions menu are SIBLINGS, so the menu button is never a button inside the
+  // card's own <button>. Layout only: the row is the card with a narrow gutter to its right.
+  cardRow: { display: 'flex', alignItems: 'stretch', gap: 2, minWidth: 0 },
+  // The trigger keeps the card's height, so a 60px card has a 60px-tall hit area and the glyph
+  // sits centred in it instead of riding the title's baseline.
+  cardMenuBtn: {
+    alignSelf: 'stretch',
+    alignItems: 'center',
+    border: 0,
+    background: 'transparent',
+    color: 'var(--ui-text-quaternary)',
+    cursor: 'pointer',
+    borderRadius: 6,
+    padding: '0 4px',
+    display: 'inline-flex',
+    flex: 'none'
+  },
   // One line with an ellipsis: the row height is fixed, so a second line would
   // clip instead of fitting. The lane badge beside it never wraps.
   cardTitle: {
@@ -4088,42 +4107,514 @@ function rowClickOpens(event) {
   return !(target && target.closest && target.closest('[data-pcc-noclick]'))
 }
 
+// ── session actions ──────────────────────────────────────────────────────────
+//
+// One menu per board card, and every verb is the gateway's own JSON-RPC: no proxy route, no core
+// import (docs/architecture-sessions-and-providers.md, section 1). The answers that look like
+// failures are STATES a session is in, not a broken card: a turn in flight, a compression already
+// running, a row that moved under the menu. They are reported as sentences and the card stays
+// usable, because this menu is the only way to act on a session from the board.
+
+const SESSION_ACTION_STATES = {
+  lock_held: 'A compression is already running on this session.',
+  revision_conflict: 'This session changed under the board, so nothing was written. Try again.',
+  session_busy: 'This session is mid-turn, so nothing was changed. Try again when the turn ends.'
+}
+
+// The gateway refuses with a JSON-RPC error whose `data.reason` is the stable code (`session_busy`,
+// `lock_held`, `revision_conflict`); `message` repeats it. Anything else is a transport failure and
+// keeps its own words, so a bug is never dressed up as a session state.
+function sessionRefusal(err) {
+  const data = err && err.data
+  const fromData = data && typeof data.reason === 'string' ? data.reason.trim() : ''
+
+  if (fromData) return fromData
+
+  const message = err && typeof err.message === 'string' ? err.message.trim() : ''
+
+  return /^[a-z][a-z0-9_]{2,}$/.test(message) ? message : ''
+}
+
+// One sentence for a refusal: the session's own state, else the gateway's words, else the caller's
+// fallback. A reason code is never printed at a person.
+function sessionActionText(err, fallback) {
+  const reason = sessionRefusal(err)
+
+  if (SESSION_ACTION_STATES[reason]) return SESSION_ACTION_STATES[reason]
+
+  const message = err && err.message ? String(err.message) : ''
+
+  return message && !/^[a-z][a-z0-9_]{2,}$/.test(message) ? message : fallback
+}
+
+// `session.mutate` is retry-idempotent: one id per user action, and the retry that follows a
+// `revision_conflict` reuses it, so the gateway answers its stored receipt instead of writing the
+// binding twice. The map lives with the card, which is why a second press of the SAME verb is still
+// one request and a different verb is a different one.
+function sessionRequestId(store, key) {
+  const known = store.get(key)
+
+  if (known) return known
+  const created =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `pcc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+
+  store.set(key, created)
+
+  return created
+}
+
+// One board re-read after a write: the store's rows and the gateway's session list (`/sessions`
+// covers the archived and label reads under it) plus the tree the project columns are drawn from.
+// `session-state` is this card's own fence, so Hide turns into Unhide where it stands.
+function refreshAfterSessionWrite() {
+  queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, 'board'] })
+  queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, 'sessions'] })
+  queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, 'tree'] })
+  queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, 'session-state'] })
+}
+
+// The row's own fence and flags. `session.list` carries no revision, no `hidden` and no
+// `project_id`, so the card asks the route that already reads state.db for exactly these ids
+// (`/sessions/labels`), with `refresh=1`: the cached copy is the one that just lost a revision race.
+// A read that fails answers null and the menu keeps the verbs that need no fence.
+function readSessionRow(sessionId) {
+  return boardRest(`/sessions/labels?ids=${encodeURIComponent(sessionId)}&refresh=1`)
+    .then(res => (res && res.ok === true && res.sessions && res.sessions[sessionId]) || null)
+    .catch(() => null)
+}
+
+function useSessionRowState(sessionId, enabled) {
+  const query = useQuery({
+    enabled: Boolean(sessionId) && Boolean(enabled),
+    queryFn: () => readSessionRow(sessionId),
+    queryKey: [QUERY_ROOT, 'session-state', sessionId],
+    retry: false,
+    staleTime: 0
+  })
+
+  // `loaded` tells "not read yet" from "read, and this home has no such row": the menu says which
+  // one it is instead of calling a first paint unavailable.
+  return { loaded: Boolean(query.isFetched), row: query.data || null }
+}
+
+// A revision-fenced `session.mutate` for the sidebar's project membership, retried ONCE on
+// `revision_conflict` against the row read again — with the same request_id, so the retry is the
+// same request. `session_busy` and `lock_held` are not retried: they are the session saying it is
+// busy, which the caller renders as a state.
+function mutateMembership({ membership, requestId, revision, sessionId }) {
+  const payload = membership.project_id
+    ? { project_membership: { state: membership.state, project_id: membership.project_id } }
+    : { project_membership: { state: membership.state } }
+  const send = expected =>
+    host.request('session.mutate', {
+      expected_revision: expected,
+      operation: 'sidebar',
+      payload,
+      request_id: requestId,
+      session_id: sessionId
+    })
+
+  return Promise.resolve(send(revision)).catch(err => {
+    if (sessionRefusal(err) !== 'revision_conflict' || !Number.isFinite(revision)) throw err
+
+    return readSessionRow(sessionId).then(fresh => {
+      if (!fresh || !Number.isFinite(fresh.revision)) throw err
+
+      return send(fresh.revision)
+    })
+  })
+}
+
+// The project picker behind `Bind to project`: the tree's own rows, with the two buckets that are
+// not projects (`isNoProject`, `isAuto`) left out, so a chat can only be bound to something a
+// person named. `preview_limit: 1` because only ids and labels are read.
+function BindProjectDialog({ onClose, onPick, open, pending, projects, reading, readFailed }) {
+  const body = reading
+    ? jsx('div', { style: S.kmenuNote, children: 'Reading projects…' })
+    : readFailed
+      ? jsx('div', { style: S.kmenuNote, children: 'The project tree could not be read, so nothing can be bound here.' })
+      : projects.length === 0
+        ? jsx('div', { style: S.kmenuNote, children: 'There is no project to bind to yet.' })
+        : jsx('div', {
+            style: { display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 320, overflowY: 'auto', minWidth: 0 },
+            children: projects.map(project =>
+              jsx(
+                Button,
+                {
+                  'aria-label': `Bind to ${project.label}`,
+                  disabled: Boolean(pending),
+                  onClick: () => onPick(project),
+                  size: 'sm',
+                  style: { justifyContent: 'flex-start', minWidth: 0 },
+                  variant: 'ghost',
+                  children: jsx('span', { style: S.ellipsis, children: project.label })
+                },
+                project.id
+              )
+            )
+          })
+
+  return jsx(Dialog, {
+    onOpenChange: next => {
+      if (!next && !pending) onClose()
+    },
+    open,
+    children: jsxs(DialogContent, {
+      className: 'max-w-md',
+      children: [
+        jsx(DialogHeader, { children: jsx(DialogTitle, { children: 'Bind to project' }) }),
+        jsx('div', {
+          style: S.branchNote,
+          children: 'Hermes\'s own project membership moves with this: the sidebar, projects.tree and this board all read the same row.'
+        }),
+        body
+      ]
+    })
+  })
+}
+
+// The card's action menu. `aria-label` names the session, because a column of ellipses with one
+// label would be a keyboard trap; every verb that writes re-reads the board afterwards and every
+// refusal is reported as a sentence over the card, never as a card that disappeared.
+function SessionActionsMenu({ session }) {
+  const [open, setOpen] = useState(false)
+  const [pending, setPending] = useState('')
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [bindOpen, setBindOpen] = useState(false)
+  const requests = useRef(new Map())
+  const { loaded, row } = useSessionRowState(session.id, open)
+  const title = sessionTitle(session)
+  const projectsQuery = useQuery({
+    enabled: bindOpen,
+    queryFn: () => host.request('projects.tree', { preview_limit: 1, ...profileParam() }),
+    queryKey: [QUERY_ROOT, 'tree', 'bind'],
+    retry: false,
+    staleTime: 30000
+  })
+  const projects = useMemo(() => {
+    const rows = projectsQuery.data && Array.isArray(projectsQuery.data.projects) ? projectsQuery.data.projects : []
+
+    return rows
+      .filter(project => project && project.id && project.isNoProject !== true && project.isAuto !== true)
+      .map(project => ({ id: String(project.id), label: String(project.label || project.id) }))
+  }, [projectsQuery.data])
+  const hidden = row ? row.hidden === true : false
+  const archived = row ? row.archived === true : Boolean(session.archived)
+  const boundProject = row ? String(row.project_id || '') : String(session.project_id || '')
+  // The fence this menu can prove. Without it no `session.mutate` is offered at all: a write that
+  // cannot name the revision it read is a write the gateway would refuse anyway.
+  const fenced = Boolean(row) && Number.isFinite(row.revision)
+
+  // One shape for every verb: a pending label on the trigger, the refusal's own sentence, and the
+  // board re-read only when the gateway said yes. `run` answers `{ok, message}`.
+  const perform = (label, run) => {
+    if (pending) return Promise.resolve(false)
+    setPending(label)
+
+    return Promise.resolve()
+      .then(run)
+      .then(outcome => {
+        if (!outcome || outcome.ok !== true) {
+          host.notify({
+            kind: 'error',
+            message: (outcome && outcome.message) || `${title}: the gateway did not answer.`
+          })
+
+          return false
+        }
+        refreshAfterSessionWrite()
+        if (outcome.message) host.notify({ kind: 'success', message: outcome.message })
+
+        return true
+      })
+      .catch(err => {
+        host.notify({ kind: 'error', message: sessionActionText(err, `${title}: the request failed.`) })
+
+        return false
+      })
+      .finally(() => setPending(''))
+  }
+
+  const compress = () =>
+    perform('Compress', () =>
+      host.request('session.compress', { session_id: session.id }).then(res => {
+        // A lock held elsewhere answers `compressed: false` — a state, not an error.
+        if (res && (res.lock_held === true || res.compressed === false)) {
+          return { ok: false, message: SESSION_ACTION_STATES.lock_held }
+        }
+        const removed = Number(res && res.removed)
+
+        return {
+          ok: true,
+          message:
+            Number.isFinite(removed) && removed > 0
+              ? `Compressed “${title}”: ${removed} messages replaced.`
+              : `Compressed “${title}”.`
+        }
+      })
+    )
+
+  const exportTranscript = () =>
+    perform('Export', () =>
+      host.request('session.export', { session_id: session.id }).then(res => {
+        const text = String((res && (res.content || res.text)) || '')
+
+        if (!text) return { ok: false, message: `“${title}” rendered no transcript to copy.` }
+
+        return Promise.resolve(writeClipboardText(text)).then(ok =>
+          ok === false
+            ? { ok: false, message: 'The transcript was rendered, but the clipboard refused it.' }
+            : { ok: true, message: `Transcript copied (${text.length.toLocaleString()} characters).` }
+        )
+      })
+    )
+
+  const toggleHidden = () =>
+    perform('Hide', () =>
+      host.request('session.set_hidden', { hidden: hidden !== true, session_id: session.id }).then(() => ({
+        ok: true,
+        message: hidden ? `“${title}” is back in the list.` : `“${title}” is hidden from the list.`
+      }))
+    )
+
+  const toggleArchived = () =>
+    perform('Archive', () =>
+      host.request('session.archive', { archived: archived !== true, session_id: session.id }).then(() => ({
+        ok: true,
+        message: archived ? `“${title}” was restored.` : `“${title}” was archived.`
+      }))
+    )
+
+  const setMembership = (key, membership, message) =>
+    perform(key, () => {
+      if (!fenced) {
+        return Promise.resolve({
+          ok: false,
+          message: `The board has no current revision for “${title}”, so nothing was moved. Open the menu again.`
+        })
+      }
+      const requestId = sessionRequestId(requests.current, key)
+
+      return mutateMembership({
+        membership,
+        requestId,
+        revision: row.revision,
+        sessionId: session.id
+      }).then(() => {
+        // Only a committed write retires the id: a refused one keeps it, so the retry is the same
+        // request and not a second mutation of the same intent.
+        requests.current.delete(key)
+
+        return { ok: true, message }
+      })
+    })
+
+  const removeSession = () => {
+    if (pending) return Promise.resolve()
+    setPending('Delete')
+
+    return host.request('session.delete', { session_id: session.id })
+      .then(() => {
+        refreshAfterSessionWrite()
+        host.notify({ kind: 'success', message: `Deleted “${title}”.` })
+      })
+      .catch(err => {
+        // ConfirmDialog owns the pending → done beat and shows this inline, staying open: a delete
+        // the session refused (it is live in another window) is a state to read, not a silent no-op.
+        throw new Error(sessionActionText(err, `Could not delete “${title}”.`))
+      })
+      .finally(() => setPending(''))
+  }
+
+  const items = [
+    jsx('div', { style: S.kmenuNote, children: title }, 'head'),
+    jsx(
+      DropdownMenuItem,
+      { disabled: Boolean(pending), onSelect: compress, children: 'Compress' },
+      'compress'
+    ),
+    jsx(
+      DropdownMenuItem,
+      { disabled: Boolean(pending), onSelect: exportTranscript, children: 'Export' },
+      'export'
+    ),
+    jsx(DropdownMenuSeparator, {}, 'sep-state'),
+    jsx(
+      DropdownMenuItem,
+      { disabled: Boolean(pending), onSelect: toggleHidden, children: hidden ? 'Unhide' : 'Hide' },
+      'hide'
+    ),
+    jsx(
+      DropdownMenuItem,
+      { disabled: Boolean(pending), onSelect: toggleArchived, children: archived ? 'Restore' : 'Archive' },
+      'archive'
+    ),
+    jsx(DropdownMenuSeparator, {}, 'sep-project'),
+    jsx(
+      DropdownMenuItem,
+      {
+        disabled: Boolean(pending) || !fenced || projectsQuery.isFetching,
+        onSelect: () => setBindOpen(true),
+        children: 'Bind to project…'
+      },
+      'bind'
+    ),
+    boundProject
+      ? jsx(
+          DropdownMenuItem,
+          {
+            disabled: Boolean(pending) || !fenced,
+            onSelect: () =>
+              setMembership('Unbind', { state: 'detached' }, `“${title}” is no longer bound to a project.`),
+            children: 'Unbind from project'
+          },
+          'unbind'
+        )
+      : null,
+    jsx(
+      DropdownMenuItem,
+      {
+        disabled: Boolean(pending) || !fenced,
+        onSelect: () => setMembership('Use folder', { state: 'auto' }, `“${title}” follows its folder again.`),
+        children: 'Use folder (auto)'
+      },
+      'auto'
+    ),
+    jsx(DropdownMenuSeparator, {}, 'sep-delete'),
+    jsx(
+      DropdownMenuItem,
+      { disabled: Boolean(pending), onSelect: () => setConfirmDelete(true), children: 'Delete' },
+      'delete'
+    ),
+    fenced
+      ? null
+      : jsx(
+          'div',
+          {
+            style: S.kmenuNote,
+            children: loaded
+              ? 'This session\'s revision is unavailable, so the project verbs are off until it can be read.'
+              : 'Reading this session\'s revision…'
+          },
+          'unfenced'
+        ),
+    pending ? jsx('div', { style: S.kmenuNote, children: `${pending}…` }, 'pending') : null
+  ]
+
+  return [
+    jsxs(
+      DropdownMenu,
+      {
+        onOpenChange: next => setOpen(next),
+        open,
+        children: [
+          jsx(DropdownMenuTrigger, {
+            asChild: true,
+            children: jsx('button', {
+              'aria-label': `Session actions: ${title}`,
+              className: 'pcc-more',
+              'data-pcc-noclick': 'true',
+              disabled: Boolean(pending),
+              onClick: event => event.stopPropagation(),
+              onPointerDown: event => event.stopPropagation(),
+              style: S.cardMenuBtn,
+              title: 'Session actions',
+              type: 'button',
+              children: jsx(Codicon, { name: 'ellipsis', size: '0.875rem' })
+            })
+          }),
+          jsx(DropdownMenuContent, {
+            align: 'end',
+            'data-pcc-noclick': 'true',
+            onClick: event => event.stopPropagation(),
+            children: items
+          })
+        ]
+      },
+      'menu'
+    ),
+    jsx(
+      ConfirmDialog,
+      {
+        confirmLabel: 'Delete',
+        description:
+          'This removes the conversation and its transcripts from this machine. It cannot be undone. Archive keeps the chat instead, and Restore brings it back.',
+        destructive: true,
+        onClose: () => setConfirmDelete(false),
+        onConfirm: removeSession,
+        open: confirmDelete,
+        title: `Delete “${title}”?`
+      },
+      'confirm'
+    ),
+    jsx(
+      BindProjectDialog,
+      {
+        onClose: () => setBindOpen(false),
+        onPick: project => {
+          setBindOpen(false)
+          setMembership('Bind', { project_id: project.id, state: 'assigned' }, `“${title}” is bound to ${project.label}.`)
+        },
+        open: bindOpen,
+        pending,
+        projects,
+        readFailed: Boolean(projectsQuery.error) || Boolean(projectsQuery.data && projectsQuery.data.ok === false),
+        reading: projectsQuery.isFetching
+      },
+      'bind'
+    )
+  ]
+}
+
+// The card and its menu are SIBLINGS inside one wrapper. A menu button nested inside `RowButton`
+// would be a <button> inside a <button>: invalid HTML that browsers re-parent, and its click would
+// open the chat instead of the menu. The trigger marks itself `[data-pcc-noclick]` too, so the
+// row's own click guard cannot fire through it either way.
 function SessionCard({ session, state, showProject, onOpen, lane, goal }) {
   const ms = sessionStamp(session)
   const model = shortModel(session.model)
   const running = RUNNING.has(state)
 
-  return jsxs(RowButton, {
-    className: 'pcc-card',
-    onClick: event => {
-      if (rowClickOpens(event)) onOpen(session.id)
-    },
-    style: S.card,
-    title: sessionTitle(session),
+  return jsxs('div', {
+    className: 'pcc-card-row',
+    style: S.cardRow,
     children: [
-      running ? jsx(ArcRing, { radius: '8px' }) : null,
-      jsxs('span', {
-        style: { display: 'flex', alignItems: 'flex-start', gap: 7, minWidth: 0 },
+      jsx(RowButton, {
+        className: 'pcc-card',
+        onClick: event => {
+          if (rowClickOpens(event)) onOpen(session.id)
+        },
+        style: { ...S.card, flex: '1 1 auto', width: 'auto' },
+        title: sessionTitle(session),
         children: [
-          state && state !== 'idle' ? jsx('span', { style: { display: 'inline-flex', paddingTop: 5, flex: 'none' }, children: jsx(LiveDot, { state }) }) : null,
-          jsx('span', { style: S.cardTitle, children: sessionTitle(session) }),
-          lane ? jsx('span', { style: { display: 'inline-flex', flex: 'none', marginLeft: 'auto' }, children: jsx(LaneBadge, { lane }) }) : null
+          running ? jsx(ArcRing, { radius: '8px' }) : null,
+          jsxs('span', {
+            style: { display: 'flex', alignItems: 'flex-start', gap: 7, minWidth: 0 },
+            children: [
+              state && state !== 'idle' ? jsx('span', { style: { display: 'inline-flex', paddingTop: 5, flex: 'none' }, children: jsx(LiveDot, { state }) }) : null,
+              jsx('span', { style: S.cardTitle, children: sessionTitle(session) }),
+              lane ? jsx('span', { style: { display: 'inline-flex', flex: 'none', marginLeft: 'auto' }, children: jsx(LaneBadge, { lane }) }) : null
+            ]
+          }),
+          jsxs('span', {
+            style: S.cardMeta,
+            children: [
+              // The goal leads the meta line: it is the one item that will not survive an overflow.
+              goal ? jsx(GoalMeta, { goal }, 'goal') : null,
+              session.archived
+                ? jsx('span', { style: { ...S.chip, color: 'var(--ui-orange)' }, children: 'Archived' }, 'archived')
+                : null,
+              session.git_branch ? jsx(BranchChip, { branch: session.git_branch }) : null,
+              showProject ? jsx('span', { style: S.metaItem, children: showProject }) : null,
+              ms ? jsx(Tip, { label: stampTip(ms), children: jsx('span', { style: S.metaItem, children: ageText(ms) }) }) : null,
+              model ? jsx('span', { style: { ...S.metaItem, maxWidth: 120 }, children: model }) : null
+            ]
+          })
         ]
       }),
-      jsxs('span', {
-        style: S.cardMeta,
-        children: [
-          // The goal leads the meta line: it is the one item that will not survive an overflow.
-          goal ? jsx(GoalMeta, { goal }, 'goal') : null,
-          session.archived
-            ? jsx('span', { style: { ...S.chip, color: 'var(--ui-orange)' }, children: 'Archived' }, 'archived')
-            : null,
-          session.git_branch ? jsx(BranchChip, { branch: session.git_branch }) : null,
-          showProject ? jsx('span', { style: S.metaItem, children: showProject }) : null,
-          ms ? jsx(Tip, { label: stampTip(ms), children: jsx('span', { style: S.metaItem, children: ageText(ms) }) }) : null,
-          model ? jsx('span', { style: { ...S.metaItem, maxWidth: 120 }, children: model }) : null
-        ]
-      })
+      jsx(SessionActionsMenu, { session }, 'menu')
     ]
   })
 }

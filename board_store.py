@@ -576,6 +576,53 @@ def _read_state_db() -> Any:
         return _STATE_DB
 
 
+def _state_int(value: Any) -> Optional[int]:
+    """One integer column, or None for anything that is not a plain int (``True`` is not 1 here)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _session_state(session_id: Optional[str]) -> dict[str, Any]:
+    """The runtime fence and sidebar flags of one stored session, ``None`` where unknown.
+
+    ``session.mutate`` is revision fenced (``expected_revision``, plus ``expected_generation`` on the
+    destructive operations), and the hide/archive/project verbs need the row's own flags before the
+    menu can even name them: Hide or Unhide, Archive or Restore, Unbind or not. None of that is in a
+    ``session.list`` row, so the card carries it from the one store that owns it, ``state.db``.
+
+    Every field is ``None`` when this home cannot answer — no ``state.db``, an old schema without the
+    columns, a locked file, or no row for the id. A card that cannot be fenced must still render: the
+    Desktop shows the action and the gateway's own refusal decides, instead of the board losing the
+    row over a read it could not make.
+    """
+    empty: dict[str, Any] = {"revision": None, "generation": None, "hidden": None,
+                             "archived": None, "project_id": None}
+    if not _clean(session_id):
+        return empty
+    try:
+        db = _read_state_db()
+        if db is None:
+            return empty
+        row = db.get_session(str(session_id))
+    except Exception:
+        log.debug("%s: session state unavailable for %s", PLUGIN_NAME, session_id, exc_info=True)
+        return empty
+    if not isinstance(row, dict):
+        return empty
+    archived = row.get("archived")
+    return {"revision": _state_int(row.get("runtime_revision")),
+            "generation": _state_int(row.get("runtime_generation")),
+            "hidden": None if row.get("hidden") is None else bool(row.get("hidden")),
+            "archived": None if archived is None else bool(archived),
+            # ``''`` is the core's "detached" and NULL its "auto": both read as no project here,
+            # which is what the menu needs to decide whether Unbind has anything to unbind.
+            "project_id": _clean(row.get("project_id"))}
+
+
 def _compression_lineage(session_id: str) -> list[str]:
     """The compression ancestors of a runtime session id, root first; ``[]`` when unavailable.
 
@@ -648,14 +695,21 @@ def session_card(session_id: Optional[str]) -> dict[str, Any]:
     Bounded on purpose: the hook fires every turn, so it must not read every status, link and
     project row the board has ever held. A runtime id whose row lives under an older compression
     ancestor resolves through ``_resolve_link_on``.
+
+    The card also carries the row's own fence and sidebar flags (``revision``, ``generation``,
+    ``hidden``, ``archived``, ``project_id``; see :func:`_session_state`), which is what lets the
+    board card act on the session the way the gateway's ``session.mutate`` expects: fenced by
+    revision, named by its real hidden/archived/project state. They are ``None`` when this home
+    cannot read the row, never an exception.
     """
     sid = _clean(session_id)
     if not sid:
-        return _ok(session_id="", link=None, status=None, project=None)
+        return _ok(session_id="", link=None, status=None, project=None, **_session_state(""))
     with _session() as conn:
         key, row = _resolve_link_on(conn, sid)
         if row is None:
-            return _ok(session_id=sid, link=None, status=None, project=None)
+            return _ok(session_id=sid, link=None, status=None, project=None,
+                       **_session_state(sid))
         link = _link_row(row)
         pid = _clean(link.get("project_id"))
         status_row = project_row = None
@@ -670,18 +724,21 @@ def session_card(session_id: Optional[str]) -> dict[str, Any]:
     state = _status_row(status_row) if status_row else None
     return _ok(session_id=key, link=link, status=state,
                lane=resolve_lane(link, state, lane_ids),
-               project=_project_row(project_row) if project_row else None)
+               project=_project_row(project_row) if project_row else None,
+               **_session_state(key))
 
 
 def card_for_project(project_id: Optional[str], session_id: Optional[str] = None) -> dict[str, Any]:
     """The same card shape as :func:`session_card` for a project resolved some other way.
 
     A session that was just opened from the board has no ``link`` row yet, so the turn-one
-    context comes from its cwd: two primary-key lookups, no scan, ``link`` stays ``None``.
+    context comes from its cwd: two primary-key lookups, no scan, ``link`` stays ``None``. The
+    session's own fence and sidebar flags come along exactly as they do from ``session_card``.
     """
     pid = _clean(project_id)
     if not pid:
-        return _ok(session_id=session_id or "", link=None, status=None, project=None)
+        return _ok(session_id=session_id or "", link=None, status=None, project=None,
+                   **_session_state(session_id))
     with _session() as conn:
         status_row = conn.execute(
             "SELECT project_id, status, note, source, updated_at FROM status "
@@ -693,7 +750,8 @@ def card_for_project(project_id: Optional[str], session_id: Optional[str] = None
     state = _status_row(status_row) if status_row else None
     return _ok(session_id=session_id or "", link=None, status=state,
                lane=resolve_lane(None, state, lane_ids),
-               project=_project_row(project_row) if project_row else None)
+               project=_project_row(project_row) if project_row else None,
+               **_session_state(session_id))
 
 
 def projects() -> list[dict[str, Any]]:

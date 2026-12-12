@@ -4529,18 +4529,97 @@ def goals(session_ids: str = Query("", description="Comma separated session ids,
 # surface as `/goals`; an id that is not a stored session is simply absent, which
 # is what lets the menu hide a `local-...` key instead of offering it.
 
+# --- Session row state -------------------------------------------------------
+#
+# The fence and the sidebar flags of a stored session. `session.list` carries none of them, and the
+# board card cannot act without them: `session.mutate` is fenced by `runtime_revision`, Hide/Unhide
+# and Archive/Restore have to name the row's current state, and Unbind only exists for a session that
+# is bound to a project. `state.db` is the store that owns the row, so it is the one read here.
+# A read that raises answers None, never an exception: a card that cannot be fenced still renders,
+# and the gateway's own refusal (session_busy, lock_held, revision_conflict) is the state it shows.
+
+def _state_int(value: Any) -> Optional[int]:
+    """One integer column, or None for anything that is not a plain int (``True`` is not 1 here)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def session_state_fields(row: Any) -> Optional[dict[str, Any]]:
+    """The four fence/sidebar fields of one stored ``sessions`` row, or None for no row.
+
+    ``project_id`` is ``""`` for both of the core's "no project" states — ``detached`` (``''``) and
+    ``auto`` (NULL) — because both mean Unbind has nothing to unbind; the plugin never guesses which
+    one wrote it.
+    """
+    if not isinstance(row, dict):
+        return None
+    archived = row.get("archived")
+    hidden = row.get("hidden")
+    return {"revision": _state_int(row.get("runtime_revision")),
+            "generation": _state_int(row.get("runtime_generation")),
+            "hidden": None if hidden is None else bool(hidden),
+            "archived": None if archived is None else bool(archived),
+            "project_id": str(row.get("project_id") or "").strip()}
+
+
+def _session_state_fields(db: Any, session_id: str) -> Optional[dict[str, Any]]:
+    """One session's state through an open handle; None when the row or the read is unavailable."""
+    try:
+        row = db.get_session(session_id)
+    except Exception as exc:  # a missing column or a locked file is "unknown", not a failed route
+        log.debug("labels: the state of %s could not be read: %s", session_id, exc)
+        return None
+    return session_state_fields(row)
+
+
+def _session_title_row(db: Any, session_id: str) -> Optional[dict[str, Any]]:
+    """The stored row a title comes from, or None when this home holds no such session.
+
+    ``get_session_list_row`` is the documented picker read (the listing columns without the
+    prompt/tool JOIN). A Hermes build whose published ``SessionDB`` narrows to the plugin guide's
+    method list does not expose it at all — the attribute read raises ``AttributeError`` — so that
+    build answers from ``get_session`` instead, which is the same row with the JOIN. Without this the
+    route answered ``sessions_unavailable`` for every id on such a build, and a menu that asks it for
+    a revision had nothing to fence with.
+    """
+    picker = getattr(db, "get_session_list_row", None)
+    if callable(picker):
+        return picker(session_id)
+    return db.get_session(session_id)
+
+
 @router.get("/sessions/labels")
-def sessions_labels(ids: str = Query("", description="Comma separated session ids, capped at 60")
+def sessions_labels(ids: str = Query("", description="Comma separated session ids, capped at 60"),
+                    refresh: int = Query(0, ge=0, le=1,
+                                         description="1 bypasses the 30 s cache")
                     ) -> dict[str, Any]:
     """The stored title of each named session, in one read.
 
-    ``{"ok": true, "labels": {session_id: title}, "missing": [session_id]}``. A
-    title is ``""`` when the stored session has none. ``missing`` lists the ids the
-    route can positively confirm are not stored sessions (they do not have the
-    gateway's id shape, so no profile's store can hold them); the caller hides only
-    those. A gateway-shaped id whose read raised, that is absent from this ONE home
-    (it may live in another profile's store), or that is past the 60-id cap is in
-    neither map and keeps the caller's fallback.
+    ``{"ok": true, "labels": {session_id: title}, "sessions": {session_id: state},
+    "missing": [session_id]}``. A title is ``""`` when the stored session has none.
+    ``missing`` lists the ids the route can positively confirm are not stored sessions
+    (they do not have the gateway's id shape, so no profile's store can hold them);
+    the caller hides only those. A gateway-shaped id whose read raised, that is absent
+    from this ONE home (it may live in another profile's store), or that is past the
+    60-id cap is in neither map and keeps the caller's fallback.
+
+    ``sessions`` is the row's own fence and sidebar flags — ``revision``
+    (``runtime_revision``), ``generation`` (``runtime_generation``), ``hidden``,
+    ``archived`` and ``project_id`` — for every id whose row was read. ``session.list``
+    carries none of them, so this is where a board card learns the revision that
+    ``session.mutate`` is fenced by, whether the menu says Hide or Unhide, and whether
+    Unbind has anything to unbind. ``project_id`` is ``""`` for a detached or automatic
+    membership, ``revision``/``generation`` a non-negative int. A state read that raises
+    leaves the id out of ``sessions`` and does NOT count as a failed title read: the menu
+    keeps its actions and lets the gateway refuse, which is a state, not a blank card.
+
+    ``refresh=1`` bypasses the 30 s cache. The card asks for it when a write was refused
+    with ``revision_conflict``: retrying a fenced mutation against a cached revision would
+    collide again, and the whole point of the fence is to retry once on the row as it is now.
 
     ``ok: false, code: "sessions_unavailable"`` is an unreadable state database, or
     every id failing: never a 500 and never an empty success, because "no labels"
@@ -4552,9 +4631,9 @@ def sessions_labels(ids: str = Query("", description="Comma separated session id
     """
     wanted = _session_id_list(ids, MAX_LABEL_SESSIONS)
     if not wanted:
-        return {"ok": True, "labels": {}, "missing": []}
+        return {"ok": True, "labels": {}, "sessions": {}, "missing": []}
     key: tuple[Any, ...] = ("sessions", "labels", tuple(sorted(wanted)))
-    cached = _cache_hit(key)
+    cached = None if refresh else _cache_hit(key)
     if cached is not None:
         return cached
     try:
@@ -4565,6 +4644,7 @@ def sessions_labels(ids: str = Query("", description="Comma separated session id
                 "error": "Session titles are unavailable because this Hermes build has no readable "
                          "state database."}
     found: dict[str, str] = {}
+    states: dict[str, dict[str, Any]] = {}
     missing: list[str] = []
     failures = 0
     try:
@@ -4572,13 +4652,16 @@ def sessions_labels(ids: str = Query("", description="Comma separated session id
             try:
                 # `get_session_list_row` is the picker-column read: it answers the
                 # row's existence and title without the prompt/tool JOIN.
-                row = db.get_session_list_row(session_id)
+                row = _session_title_row(db, session_id)
             except Exception as exc:  # one unreadable session must not blank the menu
                 failures += 1
                 log.debug("labels: %s could not be read: %s", session_id, exc)
                 continue
             if isinstance(row, dict):
                 found[session_id] = str(row.get("title") or "")
+                state = _session_state_fields(db, session_id)
+                if state is not None:
+                    states[session_id] = state
             elif not _STORED_SESSION_ID_SHAPE.match(session_id):
                 # Positively not a stored session anywhere: no gateway store mints
                 # this shape. Only this is safe for a caller to HIDE.
@@ -4595,8 +4678,9 @@ def sessions_labels(ids: str = Query("", description="Comma separated session id
         log.warning("labels: every title read failed (%d sessions)", failures)
         return {"ok": False, "code": "sessions_unavailable",
                 "error": "Session titles are unavailable because no stored session could be read."}
-    payload = {"ok": True, "labels": found, "missing": missing}
-    _cache_put(key, payload, ttl=LABELS_TTL)
+    payload = {"ok": True, "labels": found, "sessions": states, "missing": missing}
+    if not refresh:
+        _cache_put(key, payload, ttl=LABELS_TTL)
     return payload
 
 
@@ -4661,6 +4745,7 @@ def sessions_archived(limit: int = Query(ARCHIVED_MAX, ge=1, le=ARCHIVED_MAX)) -
     for row in rows or []:
         if not isinstance(row, dict) or not row.get("id"):
             continue
+        state = session_state_fields(row) or {}
         sessions.append({
             "id": str(row.get("id")),
             "title": str(row.get("title") or ""),
@@ -4673,6 +4758,13 @@ def sessions_archived(limit: int = Query(ARCHIVED_MAX, ge=1, le=ARCHIVED_MAX)) -
             # Every row this route returns is archived: carrying the flag is what
             # lets the card say "Archived" instead of looking like a live session.
             "archived": True,
+            # The fence and the sidebar flags, exactly as `/sessions/labels` answers
+            # them: a restore from this list is a fenced `session.mutate`/archive, so
+            # the card needs the revision the store handed it, not one it guessed.
+            "revision": state.get("revision"),
+            "generation": state.get("generation"),
+            "hidden": state.get("hidden"),
+            "project_id": state.get("project_id") or "",
         })
     payload = {"ok": True, "total": total, "sessions": sessions}
     _cache_put(key, payload, ttl=ARCHIVED_TTL)
