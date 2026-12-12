@@ -17,7 +17,6 @@ import {
   Blobatar,
   Button,
   Codicon,
-  ConfirmDialog,
   Dialog,
   DialogContent,
   DialogHeader,
@@ -25,7 +24,6 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
   ErrorState,
@@ -4275,6 +4273,51 @@ function BindProjectDialog({ onClose, onPick, open, pending, projects, reading, 
   })
 }
 
+// The SDK ships Dialog without a confirm preset, so the delete guard is this plugin's own dialog:
+// the same two steps as the GitHub close flow (name the consequence, then confirm), and a refusal
+// stays on screen with its own sentence instead of closing the dialog under the answer.
+function DeleteSessionDialog({ error, onCancel, onConfirm, open, pending, title }) {
+  return jsx(Dialog, {
+    onOpenChange: next => {
+      if (!next && !pending) onCancel()
+    },
+    open,
+    children: jsxs(DialogContent, {
+      className: 'max-w-md',
+      children: [
+        jsx(DialogHeader, { children: jsx(DialogTitle, { children: `Delete “${title}”?` }) }),
+        jsx('div', {
+          style: S.branchNote,
+          children:
+            'This removes the conversation and its transcripts from this machine. It cannot be undone. Archive keeps the chat instead, and Restore brings it back.'
+        }),
+        error
+          ? jsx('div', { style: { ...S.kmenuNote, color: 'var(--dt-destructive)' }, children: error })
+          : null,
+        jsxs('div', {
+          style: { display: 'flex', gap: 6, justifyContent: 'flex-end', marginTop: 4 },
+          children: [
+            jsx(Button, {
+              disabled: Boolean(pending),
+              onClick: onCancel,
+              size: 'sm',
+              variant: 'ghost',
+              children: 'Cancel'
+            }),
+            jsx(Button, {
+              disabled: Boolean(pending),
+              onClick: onConfirm,
+              size: 'sm',
+              variant: 'destructive',
+              children: pending ? 'Deleting…' : 'Delete'
+            })
+          ]
+        })
+      ]
+    })
+  })
+}
+
 // The card's action menu. `aria-label` names the session, because a column of ellipses with one
 // label would be a keyboard trap; every verb that writes re-reads the board afterwards and every
 // refusal is reported as a sentence over the card, never as a card that disappeared.
@@ -4282,6 +4325,7 @@ function SessionActionsMenu({ session }) {
   const [open, setOpen] = useState(false)
   const [pending, setPending] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
   const [bindOpen, setBindOpen] = useState(false)
   const requests = useRef(new Map())
   const { loaded, row } = useSessionRowState(session.id, open)
@@ -4414,16 +4458,18 @@ function SessionActionsMenu({ session }) {
   const removeSession = () => {
     if (pending) return Promise.resolve()
     setPending('Delete')
+    setDeleteError('')
 
     return host.request('session.delete', { session_id: session.id })
       .then(() => {
+        setConfirmDelete(false)
         refreshAfterSessionWrite()
         host.notify({ kind: 'success', message: `Deleted “${title}”.` })
       })
       .catch(err => {
-        // ConfirmDialog owns the pending → done beat and shows this inline, staying open: a delete
-        // the session refused (it is live in another window) is a state to read, not a silent no-op.
-        throw new Error(sessionActionText(err, `Could not delete “${title}”.`))
+        // A delete the session refused (it is live in another window) keeps the dialog open with its
+        // own sentence: a state to read, never a silent no-op.
+        setDeleteError(sessionActionText(err, `Could not delete “${title}”.`))
       })
       .finally(() => setPending(''))
   }
@@ -4440,7 +4486,7 @@ function SessionActionsMenu({ session }) {
       { disabled: Boolean(pending), onSelect: exportTranscript, children: 'Export' },
       'export'
     ),
-    jsx(DropdownMenuSeparator, {}, 'sep-state'),
+    jsx(Separator, {}, 'sep-state'),
     jsx(
       DropdownMenuItem,
       { disabled: Boolean(pending), onSelect: toggleHidden, children: hidden ? 'Unhide' : 'Hide' },
@@ -4451,7 +4497,7 @@ function SessionActionsMenu({ session }) {
       { disabled: Boolean(pending), onSelect: toggleArchived, children: archived ? 'Restore' : 'Archive' },
       'archive'
     ),
-    jsx(DropdownMenuSeparator, {}, 'sep-project'),
+    jsx(Separator, {}, 'sep-project'),
     jsx(
       DropdownMenuItem,
       {
@@ -4482,7 +4528,7 @@ function SessionActionsMenu({ session }) {
       },
       'auto'
     ),
-    jsx(DropdownMenuSeparator, {}, 'sep-delete'),
+    jsx(Separator, {}, 'sep-delete'),
     jsx(
       DropdownMenuItem,
       { disabled: Boolean(pending), onSelect: () => setConfirmDelete(true), children: 'Delete' },
@@ -4536,16 +4582,14 @@ function SessionActionsMenu({ session }) {
       'menu'
     ),
     jsx(
-      ConfirmDialog,
+      DeleteSessionDialog,
       {
-        confirmLabel: 'Delete',
-        description:
-          'This removes the conversation and its transcripts from this machine. It cannot be undone. Archive keeps the chat instead, and Restore brings it back.',
-        destructive: true,
-        onClose: () => setConfirmDelete(false),
+        error: deleteError,
+        onCancel: () => setConfirmDelete(false),
         onConfirm: removeSession,
         open: confirmDelete,
-        title: `Delete “${title}”?`
+        pending: pending === 'Delete',
+        title
       },
       'confirm'
     ),

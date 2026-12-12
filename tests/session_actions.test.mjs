@@ -6,7 +6,8 @@
 //   * every verb must be the gateway's own JSON-RPC (no /api/sessions fetch, no new module);
 //   * `session.mutate` must stay revision-fenced and retry-idempotent: one request_id per action,
 //     `expected_revision` from the row, one retry on `revision_conflict`;
-//   * Delete must stay behind ConfirmDialog.
+//   * Delete must stay behind a confirm dialog of the plugin's own (ConfirmDialog is not in this
+//     build's SDK surface, so the guard is Dialog + two buttons).
 //
 // Run with:
 //   node --test tests/session_actions.test.mjs
@@ -114,12 +115,13 @@ test('the project picker reads the tree the way the contract names it', () => {
   assert.match(menu, /state: 'auto'/)
 })
 
-test('delete is behind ConfirmDialog and every write refreshes the board', () => {
+test('delete is behind the plugin confirm dialog and every write refreshes the board', () => {
   const menu = body('SessionActionsMenu')
+  const dialog = body('DeleteSessionDialog')
   const refresh = body('refreshAfterSessionWrite')
 
-  assert.match(menu, /jsx\(\s*ConfirmDialog,/, 'delete asks first')
-  assert.match(menu, /destructive: true/)
+  assert.match(menu, /jsx\(\s*DeleteSessionDialog,/, 'delete asks first')
+  assert.match(dialog, /variant: 'destructive'/, 'the confirming button is the destructive one')
   assert.match(menu, /setConfirmDelete\(true\)/)
   assert.match(refresh, /invalidateQueries\(\{ queryKey: \[QUERY_ROOT, 'board'\] \}\)/)
 })
