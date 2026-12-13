@@ -331,9 +331,10 @@ def _handoff_context(store: Any, session_id: str, project_id: str = "") -> Optio
 def pre_llm_call(**kwargs: Any) -> Optional[dict[str, str]]:
     """The card this session works in, plus the project's handoff once, or ``None``.
 
-    Read only apart from the one-time injection mark the handoff claim writes. The two parts are
-    independent, so a session gets the handoff even when its card is killed or unreadable, and the
-    card even when the handoff is switched off. The hook itself never raises.
+    Read only apart from the one-time injection mark the handoff claim writes. The two parts fail
+    independently: a card read that raised or a Home-bucket card costs only the card line, while the
+    handoff is still injected from the project the card resolved to (`card_context.off` short-circuits
+    both, because it also stops that resolution). The hook itself never raises.
     """
     try:
         session_id = str(kwargs.get("session_id") or "").strip()

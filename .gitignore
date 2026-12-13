@@ -7,3 +7,7 @@ tests/.tmp/
 
 # Local worktrees live inside the repo, never in the index.
 .worktrees/
+
+# Handoff notes are written into the project's own folder by design; inside a repository that
+# folder is .hermes/handoffs, and a note is a personal record, not source.
+.hermes/
