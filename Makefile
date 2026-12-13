@@ -1,10 +1,11 @@
 PLUGIN_ID := project-command-center
 LIVE_DIR := $(HOME)/.hermes/desktop-plugins/$(PLUGIN_ID)
 
-# The suites need the Hermes venv (fastapi and the hermes packages live there).
+# The suites need a Python with fastapi and the hermes packages: the Hermes runtime
+# python (which `python3` resolves to on an installed machine) or a checkout venv.
 # Override with `make test PYTHON=/path/to/python`.
-PYTHON ?= $(shell for p in "$$HERMES_PYTHON" "$$HOME/.hermes/hermes-agent/venv/bin/python"; do \
-	if [ -n "$$p" ] && [ -x "$$p" ]; then echo "$$p"; break; fi; done)
+PYTHON ?= $(shell for p in "$$HERMES_PYTHON" "$$HOME/.hermes/hermes-agent/venv/bin/python" "$$(command -v python3 2>/dev/null)" "$$(command -v python 2>/dev/null)"; do \
+	if [ -n "$$p" ] && [ -x "$$p" ] && "$$p" -c 'import fastapi' >/dev/null 2>&1; then echo "$$p"; break; fi; done)
 
 PY_SUITES := test_hooks test_session_status test_session_actions test_lanes test_git_routes test_branch_switch test_worktrees test_icons test_avatars test_github_states test_github_reactions test_goals test_archived_sessions
 
