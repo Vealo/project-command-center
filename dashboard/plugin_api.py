@@ -18,6 +18,12 @@ with ``ctx.rest('/repo?path=...')``.
     resolves to a full detail payload (body, first 100 comments oldest first,
     submitted reviews, checks, changed files), and ``GET /github/refs`` resolves
     a list of ``#numbers`` in one batched GraphQL call for the chip row.
+  * providers: ``GET /provider?path=<folder>`` resolves which hosting service the folder's remote
+    names — github.com, a GitLab instance, or nothing — and reports the credential *state* for that
+    host (``token`` / ``cli`` / ``none`` and the variable name, never a value) through
+    ``providers.py``. No request leaves the machine: this is the skeleton the GitLab adapter is
+    wired onto, and a host with no token answers ``supported: false, reason: no_api_token`` instead
+    of silently reading unauthenticated.
   * board: the server side state of the board itself, in
     ``<hermes home>/plugin-data/project-command-center/board.db`` through
     ``board_store.py`` (statuses, session links, the project ids the board knows).
@@ -164,7 +170,9 @@ ISOLATION_NOTE = (
     "<hermes home>/plugin-data/project-command-center/icons_remote.off exists, may fetch one "
     "favicon from the homepage host the project declares or the GitHub owner avatar, https only "
     "and never a private address. No "
-    "file contents are returned and no credential file is opened. The other write surface is the "
+    "file contents are returned and no credential file is opened; the provider layer reads "
+    "``providers.json`` (host names, API bases and token variable NAMES, never a token) from the same "
+    "plugin data directory. The other write surface is the "
     "board store: statuses, session links and project ids in a local SQLite file under "
     "<hermes home>/plugin-data/project-command-center/board.db."
 )
@@ -3436,17 +3444,67 @@ async def create_worktree(payload: dict[str, Any] = Body(default={})) -> dict[st
 
 @router.get("/health")
 async def health() -> dict[str, Any]:
-    """Liveness plus what the GitHub side can do, without echoing a secret."""
+    """Liveness plus what the GitHub side can do, without echoing a secret.
+
+    ``providers`` lists every host this machine knows — the configured instances plus github.com —
+    with its kind and credential *state*: ``token``, ``cli`` or ``none`` and the name of the variable
+    a token would come from. No value is ever included, which is what makes the payload safe to
+    render.
+    """
     token = _secret_token()
     gh_available = shutil.which("gh") is not None
     gh_user = await _gh_user() if gh_available else None
+    try:
+        providers = _providers().configured()
+    except Exception:  # a missing providers.py degrades one field, never the health read
+        log.warning("project-command-center: provider config unreadable", exc_info=True)
+        providers = []
+    if token:
+        providers = [_provider_secret_scope(row) for row in providers]
     return {
         "ok": True,
         "version": PLUGIN_VERSION,
         "gh": {"available": gh_available, "authenticated": bool(gh_user), "user": gh_user},
         "token": bool(token),
+        "providers": providers,
         "isolation_note": ISOLATION_NOTE,
     }
+
+
+@router.get("/provider")
+async def provider(path: str = Query(..., description="Absolute path to the project folder")) -> dict[str, Any]:
+    """Which hosting provider this folder's remote names, and whether it can be read.
+
+    The answer is a provider with its credential *state*: ``kind``, ``host``, ``slug``, ``owner``,
+    ``api_base``, ``credential: {state, env}``, ``supported`` and a ``reason``. A host with no token
+    is ``ok: true, supported: false, reason: "no_api_token"`` — not an error, because that is this
+    machine's normal state and the UI words it. A folder outside git (``not_a_repo``), with no
+    remote or with a remote that names no host (``no_remote``) answers ``ok: false`` with HTTP 200.
+    The config is read per call, so a corrected ``providers.json`` needs no restart.
+
+    Git runs in a worker thread: the read is a fixed argv with a 5 s budget and must not block the
+    gateway's event loop while the Desktop polls the board.
+    """
+    try:
+        folder = _resolve_folder(path)
+    except _FolderMissing as exc:
+        return {"ok": False, "code": "folder_missing", "error": f"Folder not found: {exc.path}",
+                "detail": exc.path, "remote": None, "provider": None}
+    try:
+        module = _providers()
+        config = await asyncio.to_thread(module.load_config)
+        result = await asyncio.to_thread(module.provider_for_path, str(folder), config)
+    except Exception as exc:  # a broken providers.json or a missing git binary
+        log.warning("project-command-center: provider resolution failed for %s: %s", folder, exc)
+        return {"ok": False, "code": "upstream_error",
+                "error": f"The provider of {folder} could not be resolved.",
+                "detail": f"{type(exc).__name__}: {exc}", "remote": None, "provider": None}
+    resolved = result.get("provider")
+    if isinstance(resolved, dict):
+        resolved = await asyncio.to_thread(_provider_secret_scope, resolved)
+    return {"ok": bool(result.get("ok")), "code": result.get("code") or "upstream_error",
+            "error": result.get("error"), "detail": None, "remote": result.get("remote"),
+            "provider": resolved}
 
 
 @router.get("/repo")
@@ -4798,6 +4856,46 @@ def _board_store() -> Any:
             spec.loader.exec_module(module)
             _store_module = module
     return _store_module
+
+
+_providers_lock = threading.Lock()
+_providers_module: Any = None
+
+
+def _providers() -> Any:
+    """``providers.py`` from the plugin root, loaded once by path.
+
+    Same rule as ``board_store.py``: the module is code, not state, and it is not inserted into
+    ``sys.modules`` so a second copy of the plugin under another name cannot inherit it.
+    """
+    global _providers_module
+    if _providers_module is not None:
+        return _providers_module
+    with _providers_lock:
+        if _providers_module is None:
+            path = Path(__file__).resolve().parent.parent / "providers.py"
+            spec = importlib.util.spec_from_file_location("pcc_providers", path)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"cannot load {path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _providers_module = module
+    return _providers_module
+
+
+def _provider_secret_scope(provider: dict[str, Any]) -> dict[str, Any]:
+    """A github.com provider read through the credential the GitHub half actually uses.
+
+    ``providers.credential()`` answers from the environment only, because it is a pure function with
+    no core imports; this router reads ``GITHUB_TOKEN`` through ``agent.secret_scope``. Without this
+    step a working GitHub section would sit under a line claiming it needs a token.
+    """
+    if provider.get("kind") != "github" or (provider.get("credential") or {}).get("state") == "token":
+        return provider
+    if not _secret_token():
+        return provider
+    return {**provider, "credential": {"state": "token", "env": "GITHUB_TOKEN"},
+            "supported": True, "reason": ""}
 
 
 def _board_failure(exc: BaseException, **extra: Any) -> dict[str, Any]:

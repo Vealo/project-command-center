@@ -2980,6 +2980,19 @@ const S = {
   // The GitHub surface: one accent at most per row, separators between rows and
   // nothing else. Everything here is small type over tabular numerals.
   ghHead: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 },
+  // The provider line: one host, its slug and, when it cannot be read, one sentence. It sits above
+  // the tabs and never grows into a panel — a repository on a host without a token is a fact, not
+  // an error state.
+  ghProvider: { display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap', minWidth: 0 },
+  ghProviderName: {
+    fontSize: '0.6875rem',
+    color: 'var(--ui-text-tertiary)',
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap'
+  },
+  ghProviderNote: { fontSize: '0.6875rem', color: 'var(--ui-text-quaternary)' },
   ghToolbar: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '9px 0 2px', minWidth: 0 },
   // The status filter row: text-only toggles, one size down from the tab strip,
   // colour only on the ones that are on.
@@ -9727,6 +9740,17 @@ function GithubSection({ folder, mainSessions = [], projectId, sessionsByBranch 
     staleTime: 20000
   })
 
+  // Which hosting service this repository's remote names, and whether a token answers for that
+  // host. One read behind the section, 60 s stale: a provider does not change without the remote
+  // changing. A refused request (an older gateway with no /provider) is silence, not an error.
+  const providerQuery = useQuery({
+    enabled: Boolean(folder),
+    queryKey: [QUERY_ROOT, 'provider', folder],
+    queryFn: () => boardRest(`/provider?path=${encodeURIComponent(folder || '')}`),
+    retry: false,
+    staleTime: 60000
+  })
+
   const boardQuery = useQuery({
     enabled: Boolean(folder),
     queryKey: [QUERY_ROOT, 'github', 'all', folder],
@@ -9768,6 +9792,28 @@ function GithubSection({ folder, mainSessions = [], projectId, sessionsByBranch 
   // The main folder's checked-out branch. A detached HEAD reports its sha as
   // `branch`, so nothing may claim to be current there.
   const currentBranch = repo && !repo.detached ? String(repo.branch || '') : ''
+
+  // The provider line above the tabs. It is drawn only when the route named a provider: a folder
+  // outside git or with no remote has nothing to say, and a refused read is silence rather than an
+  // error in the middle of the section. `supported === false` adds one quiet sentence naming the
+  // reason — today "this host has no token", which is this machine's normal state.
+  const provider = (providerQuery.data && providerQuery.data.provider) || null
+  const providerName = provider
+    ? [
+        provider.kind && provider.kind !== 'none' ? String(provider.kind) : '',
+        provider.host && provider.slug ? `${provider.host}/${provider.slug}` : String(provider.host || '')
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : ''
+  const providerNote =
+    provider && provider.supported === false
+      ? provider.reason === 'no_api_token'
+        ? `Issues and merge requests need an API token for ${provider.host}.`
+        : provider.reason === 'unsupported_provider'
+          ? 'This host is not supported yet.'
+          : ''
+      : ''
 
   // Scroll the requested issue or pull request into view once the preset that
   // renders it has painted, then flash it so the jump is legible.
@@ -10473,6 +10519,15 @@ function GithubSection({ folder, mainSessions = [], projectId, sessionsByBranch 
           })
         ]
       }),
+      providerName
+        ? jsxs('div', {
+            style: S.ghProvider,
+            children: [
+              jsx('span', { style: S.ghProviderName, title: providerName, children: providerName }),
+              providerNote ? jsx('span', { style: S.ghProviderNote, children: providerNote }) : null
+            ]
+          })
+        : null,
       jsxs('div', {
         style: S.ghToolbar,
         children: [
