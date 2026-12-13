@@ -2938,6 +2938,45 @@ const S = {
     minWidth: 0
   },
   laneQuiet: { padding: '8px 12px', fontSize: '0.75rem', color: 'var(--ui-text-quaternary)' },
+  // The Folders block on the project page: one fixed one-line row per attached folder (path, the
+  // primary chip, two verbs) and a composer under it. Nothing here may wrap: a row that reflowed
+  // would move the Remove button out from under the pointer between two clicks.
+  foldersPanel: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 8,
+    padding: 10,
+    flex: 'none',
+    minWidth: 0,
+    borderRadius: 10,
+    border: '1px solid color-mix(in srgb, var(--ui-stroke-secondary) 55%, transparent)',
+    background: 'color-mix(in srgb, var(--ui-bg-elevated) 45%, transparent)'
+  },
+  folderRows: { display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 },
+  folderRow: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 },
+  folderPath: {
+    fontFamily: 'var(--font-mono, ui-monospace, monospace)',
+    fontSize: '0.75rem',
+    lineHeight: 1.4,
+    color: 'var(--ui-text-secondary)',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    minWidth: 0,
+    maxWidth: '100%'
+  },
+  folderComposer: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' },
+  folderCheckLabel: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    flex: 'none',
+    fontSize: '0.75rem',
+    color: 'var(--ui-text-tertiary)',
+    cursor: 'pointer'
+  },
+  folderCheck: { margin: 0, accentColor: 'var(--ui-accent)' },
+  folderNote: { fontSize: '0.6875rem', color: 'var(--ui-text-quaternary)' },
   // The GitHub surface: one accent at most per row, separators between rows and
   // nothing else. Everything here is small type over tabular numerals.
   ghHead: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 },
@@ -10674,6 +10713,269 @@ function DetailEmpty({ description, title }) {
   })
 }
 
+// --- Project folders ---------------------------------------------------------
+// A project's folders are its grouping key: `projects.tree` places a chat in a project by the
+// longest folder that contains the chat's cwd, and `session.workspace.move` moves a checkout onto
+// one of them. So the page may add, promote and detach them, but never strip a project bare: with
+// no folder, nothing groups the chats and no move has a target.
+const PROJECT_FOLDER_STATES = {
+  unknown_project: 'This project no longer exists, so nothing was changed.',
+  invalid_path: 'That is not a usable folder path. Enter an absolute path to a folder on this machine.',
+  duplicate_primary_path: 'Another project already uses that path as its primary folder.',
+  duplicate_folder: 'That folder is already attached to this project.'
+}
+
+const PROJECT_FOLDER_PENDING = {
+  add: 'Adding the folder',
+  remove: 'Removing the folder',
+  primary: 'Making that folder primary'
+}
+
+// A path compared the way a person reads it: no surrounding space, no trailing slash.
+function folderKey(value) {
+  return String(value || '').trim().replace(/\/+$/, '')
+}
+
+// The gateway refuses a folder write as a JSON-RPC error: `data.reason` when the core names one,
+// else its numeric code (5062 unknown project, 5063 invalid argument), else only the message.
+// The store's own words land in `message`, and `add_folder` reports a missing project as 5063 with
+// "no such project: …", so the message is read before the code: 5063 alone would call it a bad path.
+function projectFolderRefusal(err) {
+  const data = err && err.data
+  const named = data && typeof data.reason === 'string' ? data.reason.trim() : ''
+
+  if (named) return named
+
+  const message = err && typeof err.message === 'string' ? err.message.trim() : ''
+
+  if (/no such project/i.test(message)) return 'unknown_project'
+
+  const code = err && Number(err.code)
+
+  if (code === 5062) return 'unknown_project'
+  if (code === 5063) return 'invalid_path'
+
+  if (/folder path|empty|invalid|absolute/i.test(message)) return 'invalid_path'
+
+  return ''
+}
+
+// One sentence per refusal: a state the core names becomes a human phrase, anything else keeps the
+// gateway's own words, so a transport bug is never dressed up as a folder rule.
+function projectFolderErrorText(err, fallback) {
+  const reason = projectFolderRefusal(err)
+
+  if (PROJECT_FOLDER_STATES[reason]) return PROJECT_FOLDER_STATES[reason]
+
+  const message = String((err && (err.message || err.error)) || '').trim().replace(/[.:]+$/, '')
+
+  return message && !/^[a-z][a-z0-9_]{2,}$/.test(message) ? message : fallback
+}
+
+// A folder write changes which project a chat's cwd resolves to, so every list built from that
+// grouping is stale the moment the write lands: the folders block itself, the tree (and the board
+// columns built from it), and this project's own rows, whose header carries the primary path.
+function refreshAfterFolderWrite(projectId) {
+  queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, 'project-folders', projectId] })
+  queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, 'tree'] })
+  queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, 'project', projectId] })
+  queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, 'board'] })
+}
+
+// The project's folders, one line each, with a composer under the list. Reads `projects.get` (the
+// store's own view, folders included) and writes only through the four project RPCs.
+function ProjectFoldersPanel({ project, projectId }) {
+  const [draft, setDraft] = useState('')
+  const [asPrimary, setAsPrimary] = useState(false)
+  const [pending, setPending] = useState('')
+  const [error, setError] = useState('')
+
+  const read = useQuery({
+    enabled: Boolean(projectId),
+    queryKey: [QUERY_ROOT, 'project-folders', projectId],
+    queryFn: () => host.request('projects.get', { id: projectId, ...profileParam() }),
+    staleTime: 6000
+  })
+
+  // The read is the answer; the tree's copy stands in until it lands, so the block never blinks to
+  // "no folders" over a project whose folders the page already knows.
+  const folders = useMemo(() => {
+    const fromRead = read.data && read.data.project && read.data.project.folders
+    const list = Array.isArray(fromRead) && fromRead.length ? fromRead : ((project && project.folders) || [])
+
+    return list
+      .map(folder => (typeof folder === 'string' ? { path: folder } : folder))
+      .filter(folder => folder && folder.path)
+  }, [read.data, project])
+
+  const lastFolder = folders.length === 1
+  const busy = Boolean(pending)
+  const path = draft.trim()
+  const canAdd = Boolean(path) && !busy
+  // A failed read is a sentence, never a silent empty block: the rows below may then be the tree's
+  // older copy, and the panel says so instead of pretending it is current.
+  const readFailure =
+    read.isError && !read.data
+      ? projectFolderErrorText(read.error, 'The project store did not answer, so this list may be out of date.')
+      : ''
+  const notice = error || readFailure
+
+  const write = (key, run, done) => {
+    setPending(key)
+    setError('')
+    Promise.resolve()
+      .then(run)
+      .then(res => {
+        const next = res && res.project
+
+        if (next) queryClient.setQueryData([QUERY_ROOT, 'project-folders', projectId], { project: next })
+        refreshAfterFolderWrite(projectId)
+        if (done) done()
+      })
+      .catch(err => {
+        setError(projectFolderErrorText(err, 'The project store did not answer, so nothing was changed.'))
+      })
+      .finally(() => setPending(''))
+  }
+
+  const addFolder = () => {
+    if (!canAdd) return
+    // `add_folder` inserts with INSERT OR IGNORE, so a repeat would answer "ok" and change nothing:
+    // say it here rather than let the button look successful.
+    if (folders.some(folder => folderKey(folder.path) === folderKey(path))) {
+      setError(PROJECT_FOLDER_STATES.duplicate_folder)
+
+      return
+    }
+    const value = path
+
+    write(
+      'add',
+      () => host.request('projects.add_folder', { id: projectId, is_primary: asPrimary, path: value, ...profileParam() }),
+      () => {
+        setDraft('')
+        setAsPrimary(false)
+      }
+    )
+  }
+
+  const removeFolder = target => {
+    if (busy || folders.length <= 1) return
+    write('remove', () => host.request('projects.remove_folder', { id: projectId, path: target, ...profileParam() }))
+  }
+
+  const makePrimary = target => {
+    if (busy) return
+    write('primary', () => host.request('projects.set_primary', { id: projectId, path: target, ...profileParam() }))
+  }
+
+  return jsxs('section', {
+    'aria-label': 'Project folders',
+    style: S.foldersPanel,
+    children: [
+      jsxs('div', {
+        style: { ...S.stripHead, paddingTop: 0 },
+        children: [
+          jsx('span', { style: S.stripTitle, children: 'Folders' }),
+          read.isFetching ? jsx(Codicon, { name: 'loading', size: '0.75rem', spinning: true }) : null,
+          jsx('span', { style: S.grow }),
+          jsx('span', { style: S.count, children: folders.length })
+        ]
+      }),
+      folders.length === 0
+        ? jsx('div', { style: S.quiet, children: read.isLoading ? 'Reading folders' : 'No folders attached' })
+        : jsxs('div', {
+            style: S.folderRows,
+            children: folders.map(folder =>
+              jsxs(
+                'div',
+                {
+                  style: S.folderRow,
+                  children: [
+                    jsx(Tip, {
+                      label: folder.path,
+                      children: jsx('span', { style: S.folderPath, title: folder.path, children: folder.path })
+                    }),
+                    folder.is_primary ? jsx(Badge, { size: 'xs', variant: 'muted', children: 'primary' }) : null,
+                    jsx('span', { style: S.grow }),
+                    folder.is_primary
+                      ? null
+                      : jsx(Button, {
+                          'aria-label': `Make ${folder.path} primary`,
+                          disabled: busy,
+                          onClick: () => makePrimary(folder.path),
+                          size: 'xs',
+                          variant: 'ghost',
+                          children: 'Make primary'
+                        }),
+                    lastFolder
+                      ? jsx(Tip, {
+                          label: 'A project needs at least one folder: chats are grouped by it.',
+                          children: jsx(Button, {
+                            'aria-label': `Remove ${folder.path}`,
+                            disabled: true,
+                            size: 'xs',
+                            title: 'A project needs at least one folder: chats are grouped by it.',
+                            variant: 'ghost',
+                            children: 'Remove'
+                          })
+                        })
+                      : jsx(Button, {
+                          'aria-label': `Remove ${folder.path}`,
+                          disabled: busy,
+                          onClick: () => removeFolder(folder.path),
+                          size: 'xs',
+                          variant: 'ghost',
+                          children: 'Remove'
+                        })
+                  ]
+                },
+                folder.path
+              )
+            )
+          }),
+      jsxs('div', {
+        style: S.folderComposer,
+        children: [
+          jsx('input', {
+            'aria-label': 'Folder path',
+            disabled: busy,
+            onChange: event => setDraft(event.target.value),
+            onKeyDown: event => {
+              if (event.key === 'Enter') addFolder()
+            },
+            placeholder: '/absolute/path/to/folder',
+            style: S.branchInput,
+            value: draft
+          }),
+          jsxs('label', {
+            style: S.folderCheckLabel,
+            children: [
+              jsx('input', {
+                checked: asPrimary,
+                disabled: busy,
+                onChange: event => setAsPrimary(event.target.checked),
+                style: S.folderCheck,
+                type: 'checkbox'
+              }),
+              'Make primary'
+            ]
+          }),
+          jsx(Button, {
+            disabled: !canAdd,
+            onClick: addFolder,
+            size: 'xs',
+            variant: 'default',
+            children: pending === 'add' ? 'Adding' : 'Add folder'
+          })
+        ]
+      }),
+      busy ? jsx('span', { style: S.folderNote, children: PROJECT_FOLDER_PENDING[pending] || 'Saving' }) : null,
+      notice ? jsx('div', { role: 'alert', style: S.branchError, children: notice }) : null
+    ]
+  })
+}
+
 function ProjectDetailPage() {
   const projectId = useValue($openProject)
   const statuses = useValue($statuses)
@@ -11032,6 +11334,7 @@ function ProjectDetailPage() {
               jsx(Stat, { label: 'Last updated', tip: stampTip(updatedMs), value: updatedMs ? ageText(updatedMs) : 'No activity' })
             ]
           }),
+          jsx(ProjectFoldersPanel, { project, projectId: project.id }),
           path ? jsx(GithubSection, { folder: path, mainSessions: folderSessions, projectId: project.id, sessionsByBranch }) : null,
           jsxs('div', {
             style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 },
