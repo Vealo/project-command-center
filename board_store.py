@@ -1,4 +1,4 @@
-"""Server side board state for Project Command Center: four tables in one local SQLite file.
+"""Server side board state for Project Command Center: six tables in one local SQLite file.
 
 The board used to live entirely in the Desktop half's ``ctx.storage``, so an agent could not see
 or move a project's status and a status did not survive a reinstall of the Desktop half. This
@@ -14,6 +14,14 @@ module is the single writer of that state:
     ``status_updated_at``). The Desktop reads it for the running indicator; the tools write it.
   * ``project`` the ids, labels and absolute paths the board knows about, upserted by the Desktop
     half (``POST /board/projects``) so path based resolution has something to match.
+  * ``handoff`` one row per session that wrote a handoff note: the Markdown file's path, a title, a
+    one line summary and the index timestamps. The file is the document (``handoff.py`` writes it);
+    this row is what lets the board say "this chat has a handoff" and lets ``pre_llm_call`` find the
+    newest note of a project once, without scanning the disk.
+  * ``handoff_seen`` one row per session that was *handed* a note: the project, the note's session and
+    when. It is what makes the injection once per session (a note is written by one session and read
+    by another, so the marker cannot live on the note, and a second ``handoff`` row would list the
+    same file twice).
 
 A session's card is its own: the ``link`` lane columns hold what the session is doing right now,
 while the ``status`` row keeps the project's lane. :func:`resolve_lane` is the single rule this
@@ -123,11 +131,43 @@ CREATE TABLE IF NOT EXISTS project (
     updated_at REAL
 )
 """,
+    # The handoff index. ``path`` is a note ``handoff.py`` wrote; the row exists so a board read and
+    # the turn-one hook can answer "does this chat/project have one" without touching the disk, and
+    # ``injected_at`` is when a new session was handed this note (NULL until then).
+    """
+CREATE TABLE IF NOT EXISTS handoff (
+    session_id TEXT PRIMARY KEY,
+    project_id TEXT,
+    path TEXT NOT NULL,
+    title TEXT,
+    summary TEXT,
+    created_at REAL,
+    injected_at REAL
+)
+""",
+    # Who has already been handed a note. The marker cannot live on the note (a note is written by one
+    # session and read by another), and it must not be a second handoff row (that would put the same
+    # file in the index twice), so each receiving session gets one row here: that is what makes the
+    # injection once per session rather than once per turn.
+    """
+CREATE TABLE IF NOT EXISTS handoff_seen (
+    session_id TEXT PRIMARY KEY,
+    project_id TEXT,
+    note_session_id TEXT,
+    injected_at REAL
+)
+""",
     "CREATE INDEX IF NOT EXISTS status_updated_idx ON status (updated_at)",
     "CREATE INDEX IF NOT EXISTS link_project_idx ON link (project_id)",
+    "CREATE INDEX IF NOT EXISTS handoff_project_idx ON handoff (project_id)",
+    "CREATE INDEX IF NOT EXISTS handoff_created_idx ON handoff (created_at)",
+    "CREATE INDEX IF NOT EXISTS handoff_seen_project_idx ON handoff_seen (project_id)",
 )
 
 # Columns added after a database was first created. ``_ensure_schema`` applies them once per file.
+# A new *table* (``handoff``) needs no entry here: ``_SCHEMA`` carries its ``CREATE TABLE IF NOT
+# EXISTS`` and the whole list is replayed on the first board read of every process, so an older
+# board.db gains it in place.
 # A session's lane lives on its link row, so an existing board.db gains the lane columns in place
 # on the first read after an upgrade; the project lane in ``status`` is untouched.
 _MIGRATIONS = (
@@ -174,6 +214,7 @@ CREATE TABLE link__lanes (
 
 _LINK_COLUMNS = ("session_id, project_id, repo, issue, pr, pr_url, title, resolved_by, "
                  "created_at, updated_at, status, note, status_source, status_updated_at")
+_HANDOFF_COLUMNS = "session_id, project_id, path, title, summary, created_at, injected_at"
 
 # The schema is created once per process per database path. This is import bookkeeping, not board
 # state: no row is ever held here, every read goes to the file.
@@ -378,6 +419,13 @@ def _link_row(row: Sequence[Any]) -> dict[str, Any]:
             "status": _clean(status).lower() or None, "note": note or "",
             "status_source": _clean(status_source).lower() or None,
             "status_updated_at": status_updated_at}
+
+
+def _handoff_row(row: Sequence[Any]) -> dict[str, Any]:
+    session_id, project_id, path, title, summary, created_at, injected_at = row
+    return {"session_id": session_id, "project_id": project_id or "", "path": path or "",
+            "title": title or "", "summary": summary or "", "created_at": created_at,
+            "injected_at": injected_at}
 
 
 def _derived_lane(link: dict[str, Any]) -> str:
@@ -1276,6 +1324,165 @@ def detach_item(session_id: Optional[str], kind: str, number: Any) -> dict[str, 
             fresh = conn.execute(
                 f"SELECT {_LINK_COLUMNS} FROM link WHERE session_id = ?", (sid,)).fetchone()
             return _ok(link=_link_row(fresh))
+
+
+# --- Handoffs ----------------------------------------------------------------
+#
+# One row per session that wrote a handoff note (``handoff.py`` renders and writes the file). The row
+# is an index, not a copy: the note on disk is the document and this row only says where it is, what
+# it is about, and whether a new session was already handed it. Nothing here reads or writes the
+# note itself, and nothing here archives or deletes a session: that stays the user's move from the
+# board, through the gateway's ``session.archive``.
+
+
+def set_handoff(session_id: Optional[str], project_id: Optional[str], path: Optional[str],
+                title: Optional[str] = None, summary: Optional[str] = None, *,
+                created_at: Optional[float] = None) -> dict[str, Any]:
+    """Index one note: upsert by session id, so a session's newest handoff is the row the board reads.
+
+    ``injected_at`` is deliberately left alone on an update: it records that a note was handed to a
+    session, and rewriting the index must not turn that into "inject it again". A new row starts with
+    NULL, which is what :func:`claim_handoff_for_session` looks for.
+    """
+    sid = _clean(session_id)
+    target = _clean(path)
+    if not sid:
+        return _fail("empty_session", "session_id is required")
+    if not target:
+        return _fail("empty_path", "path is required")
+    stamp = created_at if isinstance(created_at, (int, float)) else time.time()
+    with _session() as conn:
+        with _write(conn):
+            conn.execute(
+                "INSERT INTO handoff (session_id, project_id, path, title, summary, created_at, "
+                "injected_at) VALUES (?, ?, ?, ?, ?, ?, NULL) "
+                "ON CONFLICT(session_id) DO UPDATE SET project_id = excluded.project_id, "
+                "path = excluded.path, title = excluded.title, summary = excluded.summary, "
+                "created_at = excluded.created_at",
+                (sid, _clean(project_id) or None, target, _clean(title) or None,
+                 _clean(summary) or None, float(stamp)))
+            row = conn.execute(
+                f"SELECT {_HANDOFF_COLUMNS} FROM handoff WHERE session_id = ?", (sid,)).fetchone()
+            return _ok(handoff=_handoff_row(row))
+
+
+def get_handoff(session_id: Optional[str]) -> Optional[dict[str, Any]]:
+    """The note this session wrote, or ``None``."""
+    sid = _clean(session_id)
+    if not sid:
+        return None
+    with _session() as conn:
+        row = conn.execute(
+            f"SELECT {_HANDOFF_COLUMNS} FROM handoff WHERE session_id = ?", (sid,)).fetchone()
+    return _handoff_row(row) if row else None
+
+
+def handoffs(project_id: Optional[str] = None) -> list[dict[str, Any]]:
+    """Every indexed note, newest first: one project's when *project_id* is given, else all.
+
+    ``""`` is a project id like any other here — it is the bucket a chat with no project writes
+    into — while ``None`` (no argument) means the whole index.
+    """
+    with _session() as conn:
+        if project_id is None:
+            rows = conn.execute(
+                f"SELECT {_HANDOFF_COLUMNS} FROM handoff ORDER BY created_at DESC, rowid DESC")
+        else:
+            rows = conn.execute(
+                f"SELECT {_HANDOFF_COLUMNS} FROM handoff WHERE IFNULL(project_id, '') = ? "
+                "ORDER BY created_at DESC, rowid DESC", (_clean(project_id),))
+        return [_handoff_row(row) for row in rows]
+
+
+def latest_handoff(project_id: Optional[str]) -> Optional[dict[str, Any]]:
+    """The newest note of one project, or ``None``. An empty project id answers ``None``."""
+    pid = _clean(project_id)
+    if not pid:
+        return None
+    with _session() as conn:
+        row = conn.execute(
+            f"SELECT {_HANDOFF_COLUMNS} FROM handoff WHERE IFNULL(project_id, '') = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1", (pid,)).fetchone()
+    return _handoff_row(row) if row else None
+
+
+def has_handoff_claim(session_id: Optional[str]) -> bool:
+    """True when this session has already been handed a note (the once-per-session marker)."""
+    sid = _clean(session_id)
+    if not sid:
+        return False
+    with _session() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM handoff_seen WHERE session_id = ?", (sid,)).fetchone()
+    return row is not None
+
+
+def pending_handoff(session_id: Optional[str],
+                    project_id: Optional[str]) -> Optional[dict[str, Any]]:
+    """The note a claim would hand this session right now, or ``None`` — one read, no write.
+
+    ``pre_llm_call`` fires on every turn, so the turn that has nothing to carry must not cost a write
+    transaction: this answers the same question as :func:`claim_handoff_for_session` without taking
+    the write lock, and the hook only claims when it returns a row. It answers ``None`` for a session
+    that was already handed a note, for the session's own note, and for an empty project id.
+    """
+    sid = _clean(session_id)
+    pid = _clean(project_id)
+    if not sid or not pid:
+        return None
+    with _session() as conn:
+        row = conn.execute(
+            f"SELECT {_HANDOFF_COLUMNS} FROM handoff WHERE IFNULL(project_id, '') = ? "
+            "AND injected_at IS NULL AND session_id != ? "
+            "AND NOT EXISTS (SELECT 1 FROM handoff_seen WHERE session_id = ?) "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1", (pid, sid, sid)).fetchone()
+    return _handoff_row(row) if row else None
+
+
+def claim_handoff_for_session(session_id: Optional[str],
+                              project_id: Optional[str]) -> Optional[dict[str, Any]]:
+    """Hand one note to a new session, once: the newest un-injected note of its project.
+
+    This is what ``pre_llm_call`` calls on every turn of a session that has not been handed a note
+    yet. The read, the ``injected_at`` mark and the ``handoff_seen`` row that records the receiving
+    session share one ``BEGIN IMMEDIATE`` transaction, so two sessions opening at the same moment
+    cannot both be handed the same note, and a session that already took one answers ``None`` on every
+    later turn — once per session, not once per turn.
+
+    ``None`` is also the answer for a project with no note and for the project-less bucket (an empty
+    ``project_id``, which is the board's home catch-all): that card is not a project, so it gets no
+    project handoff. A session's *own* note is skipped — it just wrote it and does not need to be told
+    about it. An older note the project still holds un-injected stays available to the next session
+    that opens, so a handoff is never stranded.
+    """
+    sid = _clean(session_id)
+    pid = _clean(project_id)
+    if not sid or not pid:
+        return None
+    now = time.time()
+    with _session() as conn:
+        with _write(conn):
+            seen = conn.execute(
+                "SELECT 1 FROM handoff_seen WHERE session_id = ?", (sid,)).fetchone()
+            if seen is not None:
+                return None
+            row = conn.execute(
+                f"SELECT {_HANDOFF_COLUMNS} FROM handoff WHERE IFNULL(project_id, '') = ? "
+                "AND injected_at IS NULL AND session_id != ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1", (pid, sid)).fetchone()
+            if row is None:
+                return None
+            claimed = _handoff_row(row)
+            conn.execute("UPDATE handoff SET injected_at = ? WHERE session_id = ?",
+                         (now, claimed["session_id"]))
+            conn.execute(
+                "INSERT INTO handoff_seen (session_id, project_id, note_session_id, injected_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET "
+                "project_id = excluded.project_id, note_session_id = excluded.note_session_id, "
+                "injected_at = excluded.injected_at",
+                (sid, pid, claimed["session_id"], now))
+            claimed["injected_at"] = now
+            return claimed
 
 
 # --- Resolution --------------------------------------------------------------

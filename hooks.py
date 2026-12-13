@@ -1,17 +1,26 @@
-"""Agent hooks for Project Command Center: card context in, PR link out.
+"""Agent hooks for Project Command Center: card context in, PR link out, handoff once.
 
 Two hooks, both synchronous and local. Neither opens a socket or reads a credential: the only files
 either one touches are the SQLite board and (on a link-row miss) the session database, both through
 ``board_store.py``. ``post_tool_call`` may run one fixed argv ``git config`` read to check a PR URL
 against the project folder's own origin remote, and nothing else.
 
-  * ``pre_llm_call``   read only. The card this session works in, one line per part, at most
-    ``MAX_CONTEXT`` characters, injected into the turn's user message. The last line tells the
-    model how to write a GitHub reference card (``::pcc-gh{...}``), so the instruction is never
-    the part that gets cut. The lane named is the session's own when it
-    has one, else the project's. No project, no injection. Three primary-key lookups, never a scan
-    of the board. Honours a kill file — ``card_context.off`` in the plugin's data directory —
-    checked on every call.
+  * ``pre_llm_call``   read only, plus one indexed write the first time a session is handed a note.
+    Two independent parts, each with its own kill file:
+      - the card: the project this session works in, one line per part, at most ``MAX_CONTEXT``
+        characters, injected into the turn's user message. The last line tells the model how to write
+        a GitHub reference card (``::pcc-gh{...}``), so the instruction is never the part that gets
+        cut. The lane named is the session's own when it has one, else the project's. No project, no
+        injection. Three primary-key lookups, never a scan of the board. ``card_context.off`` stops
+        it.
+      - the handoff: the newest handoff note of this project, once per session —
+        ``Handoff of this project from <date> — <path>`` and a summary of at most 600 characters.
+        ``store.claim_handoff_for_session`` marks the note as injected inside one write transaction,
+        so a later turn in the same session gets nothing, and two sessions opening at once cannot
+        both be handed the same note. A project with no note, the board's home bucket and an empty
+        project id inject nothing. ``handoff_context.off`` stops it.
+    Neither part needs the other: a killed card still lets the handoff through, and a card read that
+    failed still leaves the handoff intact.
   * ``post_tool_call`` after a ``terminal`` call that actually ran ``gh pr create`` and whose result
     printed a ``github.com/<owner>/<repo>/pull/<n>`` URL: records that PR on the session's link row,
     then moves that session's lane to ``review`` when it was unset, ``backlog`` or ``active``, and
@@ -19,8 +28,8 @@ against the project folder's own origin remote, and nothing else.
 
 Both fail open: every failure is a logged ``None``, because a hook that raises must never cost a
 turn. Each hook additionally honours its own kill file in the plugin's data directory —
-``card_context.off`` for the injection, ``auto_link.off`` for auto-link — checked on every call so
-switching one off needs no restart.
+``card_context.off`` for the injection, ``auto_link.off`` for auto-link, ``handoff_context.off`` for
+the handoff — checked on every call so switching one off needs no restart.
 
 Resolution follows the session's ``link`` row (``use_cwd=False``), walking the compression lineage
 when the runtime session id is newer than the id the Desktop stored the row under. The row's
@@ -39,6 +48,7 @@ import re
 import subprocess
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -47,7 +57,11 @@ log = logging.getLogger(__name__)
 PLUGIN_NAME = "project-command-center"
 KILL_FILENAME = "auto_link.off"
 CARD_KILL_FILENAME = "card_context.off"
+HANDOFF_KILL_FILENAME = "handoff_context.off"
 MAX_CONTEXT = 520
+# The handoff line is one note per project, not a second board: the summary it carries is capped so a
+# long goal cannot push the card out of the turn.
+HANDOFF_SUMMARY_MAX = 600
 LANES = "backlog, active, review, blocked, done"
 AUTO_STATUS = "review"
 AUTO_FROM = ("backlog", "active")
@@ -110,6 +124,11 @@ def card_kill_file() -> Path:
     return _plugin_data_dir() / CARD_KILL_FILENAME
 
 
+def handoff_kill_file() -> Path:
+    """``handoff_context.off`` beside the other two: stops the once-per-session handoff injection."""
+    return _plugin_data_dir() / HANDOFF_KILL_FILENAME
+
+
 def _killed() -> bool:
     """True when auto-link is switched off. Checked on every call: no cache, no restart.
 
@@ -133,6 +152,16 @@ def _card_killed() -> bool:
         return card_kill_file().exists()
     except Exception:
         log.debug("%s: card kill file unreadable, treating card context as off", PLUGIN_NAME,
+                  exc_info=True)
+        return True
+
+
+def _handoff_killed() -> bool:
+    """True when the handoff injection is switched off. Same rule: no cache, unreadable means off."""
+    try:
+        return handoff_kill_file().exists()
+    except Exception:
+        log.debug("%s: handoff kill file unreadable, treating handoff as off", PLUGIN_NAME,
                   exc_info=True)
         return True
 
@@ -221,15 +250,16 @@ def _is_home_bucket(project: dict[str, Any]) -> bool:
     return bool(paths) and all(p == str(Path.home()) for p in paths)
 
 
-def pre_llm_call(**kwargs: Any) -> Optional[dict[str, str]]:
-    """The card this session works in, or ``None``. Read only: one project, one turn."""
+def _card_context(store: Any, session_id: str) -> tuple[Optional[str], str]:
+    """``(the card line or None, the project it resolved to or "")``. Its own kill file, its failures.
+
+    Split out of :func:`pre_llm_call` so the handoff line is decided separately: one board read that
+    went wrong here must not cost the other injection. The project id comes back because the handoff
+    part needs exactly the same answer and resolving it twice would cost a second scan per turn.
+    """
     try:
         if _card_killed():
-            return None
-        session_id = str(kwargs.get("session_id") or "").strip()
-        if not session_id:
-            return None
-        store = _store()
+            return None, ""
         card = store.session_card(session_id)
         link = card.get("link") or {}
         project_id = str(link.get("project_id") or "").strip()
@@ -239,18 +269,83 @@ def pre_llm_call(**kwargs: Any) -> Optional[dict[str, str]]:
             # was anchored to, so turn one already knows its card.
             project_id = _project_from_session_cwd(store, session_id)
             if not project_id:
-                return None
+                return None, ""
             card = store.card_for_project(project_id, session_id=session_id)
         project = card.get("project") or {}
         if _is_home_bucket(project):
-            return None
+            return None, project_id
         # The session's own lane wins; the store's resolve_lane holds the same rule the Desktop
         # renderer applies to the rows /board hands it.
         lane_info = card.get("lane") or store.resolve_lane(link, card.get("status"))
         lane = lane_info.get("status") or "backlog (unset)"
         label = str(project.get("label") or project_id)
-        return {"context": _context(label, lane, link.get("issue"), link.get("title") or "",
-                                    link.get("pr"))}
+        return _context(label, lane, link.get("issue"), link.get("title") or "",
+                        link.get("pr")), project_id
+    except Exception:
+        log.debug("%s: card context skipped", PLUGIN_NAME, exc_info=True)
+        return None, ""
+
+
+def _created_day(stamp: Any) -> str:
+    """``YYYY-MM-DD`` for the index's ``created_at``, today when it cannot be read."""
+    try:
+        return datetime.fromtimestamp(float(stamp)).strftime("%Y-%m-%d")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return datetime.now().strftime("%Y-%m-%d")
+
+
+def _handoff_context(store: Any, session_id: str, project_id: str = "") -> Optional[str]:
+    """The project's newest handoff note, handed to this session once: ``\\n\\nHandoff of …``.
+
+    Independent of the card and of ``card_context.off``: they answer different questions (which card
+    am I on, what did the previous chat decide) and either may be switched off alone.
+
+    One read per turn, no write: ``store.pending_handoff`` answers "is there a note for this session"
+    and only a real row goes on to the claim, which marks the note injected and records the receiving
+    session in ``handoff_seen`` under the write lock. That marker is what makes this once per session
+    rather than once per turn.
+    """
+    try:
+        if _handoff_killed():
+            return None
+        pid = str(project_id or "").strip() or str(store.resolve_project(session_id=session_id)
+                                                  or "").strip()
+        if not pid:
+            return None
+        if not store.pending_handoff(session_id, pid):
+            return None
+        if _is_home_bucket(store.get_project(pid) or {}):
+            return None
+        claimed = store.claim_handoff_for_session(session_id, pid)
+        if not claimed:
+            return None
+        summary = " ".join(str(claimed.get("summary") or "").split())[:HANDOFF_SUMMARY_MAX]
+        line = (f"\n\nHandoff of this project from {_created_day(claimed.get('created_at'))} — "
+                f"{claimed.get('path')}")
+        return f"{line}\n{summary}" if summary else line
+    except Exception:
+        log.debug("%s: handoff context skipped", PLUGIN_NAME, exc_info=True)
+        return None
+
+
+def pre_llm_call(**kwargs: Any) -> Optional[dict[str, str]]:
+    """The card this session works in, plus the project's handoff once, or ``None``.
+
+    Read only apart from the one-time injection mark the handoff claim writes. The two parts are
+    independent, so a session gets the handoff even when its card is killed or unreadable, and the
+    card even when the handoff is switched off. The hook itself never raises.
+    """
+    try:
+        session_id = str(kwargs.get("session_id") or "").strip()
+        if not session_id:
+            return None
+        store = _store()
+        card, project_id = _card_context(store, session_id)
+        handoff = _handoff_context(store, session_id, project_id)
+        text = card or ""
+        if handoff:
+            text = f"{text}{handoff}" if text else str(handoff).lstrip("\n")
+        return {"context": text} if text else None
     except Exception:
         log.debug("%s: pre_llm_call skipped", PLUGIN_NAME, exc_info=True)
         return None

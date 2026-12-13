@@ -7,7 +7,7 @@ LIVE_DIR := $(HOME)/.hermes/desktop-plugins/$(PLUGIN_ID)
 PYTHON ?= $(shell for p in "$$HERMES_PYTHON" "$$HOME/.hermes/hermes-agent/venv/bin/python" "$$(command -v python3 2>/dev/null)" "$$(command -v python 2>/dev/null)"; do \
 	if [ -n "$$p" ] && [ -x "$$p" ] && "$$p" -c 'import fastapi' >/dev/null 2>&1; then echo "$$p"; break; fi; done)
 
-PY_SUITES := test_hooks test_session_status test_session_actions test_lanes test_git_routes test_branch_switch test_worktrees test_icons test_avatars test_github_states test_github_reactions test_goals test_archived_sessions test_providers
+PY_SUITES := test_hooks test_session_status test_session_actions test_lanes test_git_routes test_branch_switch test_worktrees test_icons test_avatars test_github_states test_github_reactions test_goals test_archived_sessions test_providers test_handoff
 
 .PHONY: dev validate test test-py test-js
 

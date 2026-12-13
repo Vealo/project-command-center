@@ -4883,6 +4883,32 @@ def _providers() -> Any:
     return _providers_module
 
 
+_handoff_lock = threading.Lock()
+_handoff_module: Any = None
+
+
+def _handoff() -> Any:
+    """``handoff.py`` from the plugin root, loaded once by path.
+
+    Same rule as ``board_store.py`` and ``providers.py``: the module is code, not state, and it is
+    not inserted into ``sys.modules``, so a second copy of the plugin under another name cannot
+    inherit it.
+    """
+    global _handoff_module
+    if _handoff_module is not None:
+        return _handoff_module
+    with _handoff_lock:
+        if _handoff_module is None:
+            path = Path(__file__).resolve().parent.parent / "handoff.py"
+            spec = importlib.util.spec_from_file_location("pcc_handoff", path)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"cannot load {path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _handoff_module = module
+    return _handoff_module
+
+
 def _provider_secret_scope(provider: dict[str, Any]) -> dict[str, Any]:
     """A github.com provider read through the credential the GitHub half actually uses.
 
@@ -5105,3 +5131,112 @@ def board_seed(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
     if result.get("ok"):
         _broadcast_board("status", None, source="user")
     return result
+
+
+# --- Handoff -----------------------------------------------------------------
+#
+# The note itself is a Markdown file inside the project folder (``handoff.py`` renders and writes it,
+# never overwriting one); the index in board.db says which file belongs to which session. Nothing on
+# this path writes ``state.db``, archives or deletes a session: closing the chat is the user's move
+# from the board, through the gateway's ``session.archive``, and the tool's answer says so.
+
+_HANDOFF_PREVIEW = 8000
+_HANDOFF_LISTS = ("decisions", "changes", "open_questions", "next_steps", "links")
+
+
+def _handoff_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """The note's fields from a request body: a couple of strings and five string lists.
+
+    A field that is neither a string nor a list of strings is a broken body, not a section that was
+    left out, so it answers 422 exactly as FastAPI does for any other malformed body.
+    """
+    fields: dict[str, Any] = {}
+    for key in ("title", "goal") + _HANDOFF_LISTS:
+        value = payload.get(key)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            fields[key] = value
+            continue
+        if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+            fields[key] = list(value)
+            continue
+        raise HTTPException(status_code=422, detail=f"{key} must be a string or a list of strings")
+    return fields
+
+
+@router.post("/board/handoff")
+def board_handoff(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Write a handoff note into the project's folder and index it. Body
+    ``{session_id, project_id?, title?, goal?, decisions?, changes?, open_questions?, next_steps?,
+    links?, path?}``.
+
+    The target is ``<project folder>/.hermes/handoffs/<date>-<slug>.md``; a session with no project
+    writes into ``<hermes home>/handoffs``. An existing note is never overwritten — the new one lands
+    as ``-2``, ``-3``, … — and an explicit ``path`` is honoured only when it is ``.md`` and resolves
+    inside the folder it belongs to. Refusals are HTTP 200 with ``ok: false`` and ``code`` one of
+    ``no_folder``, ``bad_path``, ``too_large``, ``write_failed``, ``index_failed``; a body without a
+    ``session_id`` is 400 and a field of the wrong type is 422, because neither can describe a note.
+    """
+    session_id = str(payload.get("session_id") or "").strip()
+    if not session_id:
+        raise HTTPException(status_code=400, detail="session_id is required")
+    fields = _handoff_fields(payload)
+    raw_path = payload.get("path")
+    if raw_path is not None and not isinstance(raw_path, str):
+        raise HTTPException(status_code=422, detail="path must be a string")
+    project_id = str(payload.get("project_id") or "").strip()
+    target = str(raw_path).strip() if isinstance(raw_path, str) and str(raw_path).strip() else None
+    try:
+        result = _handoff().write_for_session(_board_store(), session_id, project_id, fields,
+                                              path=target)
+    except Exception as exc:
+        return _board_failure(exc, session_id=session_id, project_id=project_id)
+    if result.get("ok"):
+        _broadcast_board("handoff", result.get("project_id") or None,
+                         session_id=result.get("session_id"), path=result.get("path"),
+                         source="user")
+    return result
+
+
+@router.get("/board/handoff")
+def board_handoff_list(project_id: Optional[str] = Query(
+        None, description="One project's notes; omit for every indexed note")) -> dict[str, Any]:
+    """The handoff index, newest first: ``{session_id, project_id, path, title, summary,
+    created_at, injected_at}`` per row.
+
+    ``injected_at`` is when a new session was handed that note (NULL until then), which is what lets
+    the board draw "already carried over" apart from "waiting to be picked up". A broken database is
+    ``ok: false, code: store_error`` with an empty list, never a 500.
+    """
+    try:
+        rows = _board_store().handoffs(project_id)
+    except Exception as exc:
+        return _board_failure(exc, handoffs=[])
+    return {"ok": True, "handoffs": rows}
+
+
+@router.get("/handoff/note")
+def handoff_note(session_id: str = Query(..., description="The session whose note to read")) -> dict[str, Any]:
+    """One session's note for a preview: ``{ok, path, text}`` with the text capped at 8 KiB.
+
+    Only a path the index already holds for this session is read, so the route cannot be turned into
+    a file reader for an arbitrary path. No row is ``code: no_handoff``, and so is a note that is gone
+    from the disk or larger than the preview cap — opening it in an editor is the better answer than
+    shipping a transcript into a response.
+    """
+    sid = str(session_id or "").strip()
+    try:
+        row = _board_store().get_handoff(sid)
+    except Exception as exc:
+        return _board_failure(exc, session_id=sid, path=None, text="")
+    if not row:
+        return {"ok": False, "code": "no_handoff", "session_id": sid,
+                "error": "this session has no handoff note"}
+    text = _handoff().read_note(row.get("path"), _HANDOFF_PREVIEW)
+    if text is None:
+        return {"ok": False, "code": "no_handoff", "session_id": sid,
+                "path": row.get("path"),
+                "error": "the note is missing or larger than the preview limit"}
+    return {"ok": True, "path": row.get("path"), "text": text}
+

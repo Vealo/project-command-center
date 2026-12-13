@@ -1,4 +1,4 @@
-"""Project Command Center, agent half: three tools over the board store, plus two board hooks.
+"""Project Command Center, agent half: four tools over the board store, plus two board hooks.
 
 The Desktop half renders the board; this half lets the agent read it and move it. Both write to the
 same local SQLite file through ``board_store.py`` at the plugin root, so a status the agent sets is
@@ -8,11 +8,15 @@ the status the board shows after the next ``board.changed`` event.
   * ``pcc_set_status``  move this session's card, or a project's, to backlog / active / review /
     blocked / done.
   * ``pcc_work_item``   attach or detach the issue or PR the current session works on.
+  * ``pcc_handoff``     write this session's handoff note into the project's folder (``handoff.py``)
+    and index it, so the next chat opened there is handed the note once. It never archives anything:
+    the answer asks the user to archive the chat from the board.
 
 ``hooks.py`` holds the two agent hooks registered alongside the tools: ``pre_llm_call`` injects a
-<= ``MAX_CONTEXT`` character card summary into the turn, and ``post_tool_call`` records the PR a terminal
-``gh pr create`` opened (unless ``auto_link.off`` sits in the plugin's data directory). Neither
-hook reaches the network or starts a process; both read and write the same local store.
+<= ``MAX_CONTEXT`` character card summary into the turn (and, once per session, the project's newest
+handoff note), and ``post_tool_call`` records the PR a terminal ``gh pr create`` opened (unless
+``auto_link.off`` sits in the plugin's data directory). Neither hook reaches the network or starts a
+process; both read and write the same local store.
 
 Every handler takes ``(args, **kwargs)`` (the dispatcher signature-inspects context kwargs such as
 ``session_id``), never raises, and returns a JSON string. The project is resolved with
@@ -41,6 +45,8 @@ TOOLSET = "project_command_center"
 
 _STORE_LOCK = threading.Lock()
 _STORE: Any = None
+_HANDOFF_LOCK = threading.Lock()
+_HANDOFF: Any = None
 
 
 def _store() -> Any:
@@ -58,6 +64,23 @@ def _store() -> Any:
             spec.loader.exec_module(module)
             _STORE = module
     return _STORE
+
+
+def _handoff() -> Any:
+    """``handoff.py``, loaded by path once. The note writer is code, not state."""
+    global _HANDOFF
+    if _HANDOFF is not None:
+        return _HANDOFF
+    with _HANDOFF_LOCK:
+        if _HANDOFF is None:
+            path = Path(__file__).resolve().parent / "handoff.py"
+            spec = importlib.util.spec_from_file_location("pcc_handoff", path)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"cannot load {path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _HANDOFF = module
+    return _HANDOFF
 
 
 def _json(payload: dict[str, Any]) -> str:
@@ -231,12 +254,64 @@ def _pcc_work_item(args: dict[str, Any], **kwargs: Any) -> str:
                   "project_id": project_id, "link": link})
 
 
+@_guard("pcc_handoff")
+def _pcc_handoff(args: dict[str, Any], **kwargs: Any) -> str:
+    """Write this session's handoff note and index it. Nothing is archived: the user does that."""
+    store = _store()
+    session_id = _session_id(kwargs)
+    if not session_id:
+        return _json({"ok": False, "code": "no_session",
+                      "error": "this tool needs a session id; it writes this session's handoff"})
+    project_id = store.resolve_project(session_id=session_id, explicit=args.get("project")) or ""
+    fields = {key: args[key] for key in ("title", "goal", "decisions", "changes", "open_questions",
+                                         "next_steps", "links")
+              if args.get(key) is not None}
+    written = _handoff().write_for_session(store, session_id, project_id, fields)
+    if not written.get("ok"):
+        return _json(written)
+    _broadcast("handoff", project_id or None, path=written.get("path"), session_id=session_id,
+               source="agent")
+    return _json({"ok": True, "code": "ok", "path": written.get("path"),
+                  "project_id": project_id, "session_id": session_id,
+                  "note": "Ask the user to archive this chat from the board when they are done."})
+
+
 # --- Schemas -----------------------------------------------------------------
 
 _PROJECT_ARG = {
     "type": "string",
     "description": ("Project id, or its exact label. Omit to use the project this session is attached "
                     "to, else the project whose folder contains the current working directory."),
+}
+
+_HANDOFF_SCHEMA = {
+    "description": ("Write this session's handoff: a durable Markdown note in the project's folder "
+                    "that the next chat opened in this project is handed once. It records the goal, "
+                    "the decisions and why they were made, what changed, what is still open, the "
+                    "next concrete steps and the links. It never archives or deletes the session: "
+                    "ask the user to archive this chat from the board when they are done."),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "goal": {"type": "string",
+                     "description": "One paragraph: what this session set out to do."},
+            "decisions": {"type": "array", "items": {"type": "string"},
+                          "description": "What was chosen and WHY — the part compression loses."},
+            "changes": {"type": "array", "items": {"type": "string"},
+                        "description": "Files, commits, PRs: what actually changed."},
+            "open_questions": {"type": "array", "items": {"type": "string"},
+                               "description": "What is still undecided."},
+            "next_steps": {"type": "array", "items": {"type": "string"},
+                           "description": "Ordered, concrete next steps."},
+            "links": {"type": "array", "items": {"type": "string"},
+                      "description": "Issue and PR URLs, docs, the handoff this one continues."},
+            "title": {"type": "string",
+                      "description": "The note's title; defaults to the project's label."},
+            "project": _PROJECT_ARG,
+        },
+        "required": ["goal", "decisions", "changes", "open_questions", "next_steps"],
+        "additionalProperties": False,
+    },
 }
 
 _BOARD_SCHEMA = {
@@ -295,7 +370,7 @@ _WORK_ITEM_SCHEMA = {
 
 
 def register(ctx) -> None:  # noqa: ANN001 - the PluginContext type lives in core
-    """Register the three board tools and the two board hooks.
+    """Register the four board tools and the two board hooks.
 
     ``register()`` must stay cheap: it only binds handlers and callbacks, and neither hook opens
     the database here — they read the board when they fire.
@@ -304,6 +379,7 @@ def register(ctx) -> None:  # noqa: ANN001 - the PluginContext type lives in cor
         ("pcc_board", _BOARD_SCHEMA, _pcc_board, "🗂"),
         ("pcc_set_status", _STATUS_SCHEMA, _pcc_set_status, "📍"),
         ("pcc_work_item", _WORK_ITEM_SCHEMA, _pcc_work_item, "🔗"),
+        ("pcc_handoff", _HANDOFF_SCHEMA, _pcc_handoff, "📬"),
     ):
         ctx.register_tool(name=name, toolset=TOOLSET, schema=schema, handler=handler,
                           description=schema["description"], emoji=emoji)
@@ -312,5 +388,5 @@ def register(ctx) -> None:  # noqa: ANN001 - the PluginContext type lives in cor
         register_hooks(ctx)
     except Exception:  # the tools above still work; the hooks are the only thing lost
         log.warning("%s: agent hooks were not registered", PLUGIN_NAME, exc_info=True)
-    log.debug("%s %s: registered 3 tools in toolset %s and 2 hooks",
+    log.debug("%s %s: registered 4 tools in toolset %s and 2 hooks",
               PLUGIN_NAME, PLUGIN_VERSION, TOOLSET)

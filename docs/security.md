@@ -34,7 +34,7 @@ All three are checked on every call, so they take effect without a restart.
 
 ## Agent tools and hooks
 
-- `pcc_board` reads the board. `pcc_set_status` sets a lane on a project or on the calling session. `pcc_work_item` attaches or detaches the current session's issue or PR. None of them make a network call or run a shell command.
+- `pcc_board` reads the board. `pcc_set_status` sets a lane on a project or on the calling session. `pcc_work_item` attaches or detaches the current session's issue or PR. `pcc_handoff` writes a handoff note: one Markdown file inside the project folder (or `<hermes home>/handoffs` for a chat with no project), created if absent and never overwritten. None of them make a network call; `pcc_handoff` runs one fixed argv `git rev-parse` to name the current branch, and nothing else.
 - `pre_llm_call` injects one short block naming the project, lane, issue and PR of the current session, so the agent knows where it is. It is text in the request, not a tool call.
 - `post_tool_call` inspects `terminal` calls for `gh pr create` and the resulting PR URL, then records the link and moves the session to review. It never overwrites a lane a person set, and it writes nothing while `auto_link.off` exists.
 

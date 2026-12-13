@@ -79,6 +79,8 @@ Archived sessions are not silent: the bottom of the board tells you how many are
 
 Sessions carry a lane: unfiled, backlog, active, review, blocked, done or canceled. A merged PR or a completed issue lands in done, a closed one in canceled, and a session nothing claims sits in unfiled. The board summarises them per project, so "who is on review" is a glance instead of a hunt.
 
+When a session is done with a piece of work, it can hand the context over instead of losing it: a handoff note is a Markdown file in that project's folder (`.hermes/handoffs/`, written once and never overwritten), and the next chat opened in the project is told where it is, once. Archiving the finished chat stays your move from the board.
+
 ## What it never does
 
 It does not send your prompts. It does not stash, discard or force anything in your repos. It does not phone home. Avatar images, GitHub and the favicon of a project you point it at are the only things it fetches, and every one of those paths has a kill file.
