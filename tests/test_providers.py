@@ -423,9 +423,11 @@ def main() -> int:
 
     with provider_env(), gh_cli(False):
         gh_provider = providers.provider_for_path(str(github_repo))
-        check("a github remote without a token says so",
+        check("a github remote without a token still reads (anonymous), not unsupported",
               gh_provider["provider"]["kind"] == "github"
-              and gh_provider["provider"]["reason"] == "no_api_token",
+              and gh_provider["provider"]["supported"] is True
+              and gh_provider["provider"]["reason"] == "anonymous"
+              and gh_provider["provider"]["authenticated"] is False,
               gh_provider["provider"])
         unknown = providers.provider_for_path(str(unknown_repo))
         check("an unknown host is unsupported_provider, not an error",
@@ -459,7 +461,8 @@ def main() -> int:
               body["provider"]["supported"] is False
               and body["provider"]["reason"] == "no_api_token", body["provider"])
         check("every provider key the UI reads is present",
-              {"kind", "host", "slug", "owner", "api_base", "credential", "supported", "reason"}
+              {"kind", "host", "slug", "owner", "api_base", "credential", "supported", "reason",
+               "authenticated"}
               <= set(body["provider"]), sorted(body["provider"]))
 
         response = client.get("/provider", params={"path": str(no_remote)})

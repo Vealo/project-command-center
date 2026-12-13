@@ -343,11 +343,14 @@ def _failure(code: str, error: str, remote: Optional[str] = None) -> dict[str, A
 def provider_for_path(path: str, cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """The provider of the repository containing *path*, without any network call.
 
-    ``ok`` is true when a hosting provider was resolved — including one with no credential, which
-    is ``supported: false`` with ``reason: "no_api_token"`` rather than an error: a repository on a
-    host without a token is a normal state of this machine, and the UI words it. A folder outside
-    git is ``not_a_repo``, a repository with no remote (or a remote that names no host, a local
-    path) is ``no_remote``, matching what ``/repo`` and ``/github`` already answer.
+    ``ok`` is true when a hosting provider was resolved. A GitLab host with no credential is
+    ``supported: false`` with ``reason: "no_api_token"`` rather than an error: a repository on a host
+    without a token is a normal state of this machine, and the UI words it. A github.com host with no
+    credential is ``supported: true`` with ``reason: "anonymous"`` — the /github path already reads
+    public repositories unauthenticated, and only its GraphQL extras need a credential — while
+    ``authenticated`` says whether one answered. A folder outside git is ``not_a_repo``, a repository
+    with no remote (or a remote that names no host, a local path) is ``no_remote``, matching what
+    ``/repo`` and ``/github`` already answer.
     """
     folder = Path(path)
     if not folder.is_dir():
@@ -366,7 +369,13 @@ def provider_for_path(path: str, cfg: Optional[dict[str, Any]] = None) -> dict[s
     host = parsed["host"]
     kind = kind_for(host, cfg)
     cred = credential(host, kind, cfg) if kind else {"state": "none", "env": None}
-    supported = bool(kind) and cred["state"] != "none"
+    # GitHub answers public REST reads with no credential at all — the /github path already sends
+    # them anonymously and only its GraphQL extras (refs, some counts) need one — so a github host is
+    # readable without a token; the token lifts the rate limit and opens private repositories. A
+    # GitLab instance is NOT read anonymously here: its adapter is not wired yet and self-hosted
+    # instances usually require a token, so it stays "no_api_token" until it can actually answer.
+    anonymous = bool(kind) and kind == "github" and cred["state"] == "none"
+    supported = bool(kind) and (cred["state"] != "none" or anonymous)
     provider = {
         "kind": kind or "none",
         "host": host,
@@ -374,8 +383,14 @@ def provider_for_path(path: str, cfg: Optional[dict[str, Any]] = None) -> dict[s
         "owner": parsed["owner"],
         "api_base": api_base(kind, host, cfg) if kind else "",
         "credential": cred,
+        "authenticated": cred["state"] != "none",
         "supported": supported,
-        "reason": "" if supported else ("no_api_token" if kind else "unsupported_provider"),
+        "reason": (
+            "" if supported and not anonymous
+            else "anonymous" if anonymous
+            else "no_api_token" if kind
+            else "unsupported_provider"
+        ),
     }
     return {"ok": True, "code": "ok", "error": None, "remote": remote, "provider": provider}
 

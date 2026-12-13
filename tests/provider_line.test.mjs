@@ -92,6 +92,7 @@ test('only supported === false earns the quiet sentence, one per reason', () => 
   const block = providerBlock(section)
 
   assert.match(block, /provider && provider\.supported === false/, 'the sentence is for unsupported hosts')
+  assert.match(block, /provider\.reason === 'anonymous'/, 'an anonymous read is named, not an error')
   assert.match(block, /provider\.reason === 'no_api_token'/, 'the missing token is a named reason')
   assert.match(block, /`Issues and merge requests need an API token for \$\{provider\.host\}\.`/,
     'the token sentence names the host')

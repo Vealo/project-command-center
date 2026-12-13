@@ -9807,13 +9807,15 @@ function GithubSection({ folder, mainSessions = [], projectId, sessionsByBranch 
         .join(' · ')
     : ''
   const providerNote =
-    provider && provider.supported === false
-      ? provider.reason === 'no_api_token'
-        ? `Issues and merge requests need an API token for ${provider.host}.`
-        : provider.reason === 'unsupported_provider'
-          ? 'This host is not supported yet.'
-          : ''
-      : ''
+    provider && provider.reason === 'anonymous'
+      ? `Reading ${provider.kind || 'this host'} anonymously: public reads are rate-limited, and private repositories need a token.`
+      : provider && provider.supported === false
+        ? provider.reason === 'no_api_token'
+          ? `Issues and merge requests need an API token for ${provider.host}.`
+          : provider.reason === 'unsupported_provider'
+            ? 'This host is not supported yet.'
+            : ''
+        : ''
 
   // Scroll the requested issue or pull request into view once the preset that
   // renders it has painted, then flash it so the jump is legible.
