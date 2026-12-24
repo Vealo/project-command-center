@@ -109,7 +109,7 @@ from typing import Any, Mapping, NamedTuple, NotRequired, Optional, Sequence, Ty
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
-from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query, Response
 
 log = logging.getLogger(__name__)
 
@@ -3562,6 +3562,21 @@ async def _repo_read(folder: Path) -> dict[str, Any]:
 # manifest is not read here (that is a later slice): ``manifest.exists`` is always false and no
 # script or command is ever run.
 _DASHBOARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+# What the dashboard file route serves inline, by suffix. Everything else is an attachment:
+# no SVG/HTML beyond the report types, no script-capable type is guessed from content.
+_SOURCE_MEDIA_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
 
 
 def _dashboard_project_id(raw: Any) -> str:
@@ -3693,6 +3708,120 @@ async def dashboard(project_id: Optional[str] = Query(
                 "error": f"The dashboard of {folder} could not be read.", "project_id": pid,
                 "path": str(folder), "manifest": {"exists": False}, "blocks": [],
                 "fetched_at": _now_iso()}
+
+
+@router.get("/dashboard/history")
+async def dashboard_history(project_id: Optional[str] = Query(
+        None, description="The board project id, e.g. p_..."),
+        block_id: Optional[str] = Query(None, description="A declared block id")) -> dict[str, Any]:
+    """The recent history of one block's values, oldest first, at most 10 entries.
+
+    Answer ``{ok, block_id, history: [{at, status, result}]}`` from the cache only: nothing
+    runs and the cache is not rewritten. A block with no recorded attempt yet (or an id that
+    never wrote one) answers ``history: []``. Refusals are HTTP 200 with ``ok: false`` and
+    ``history: []``: ``not_a_project``, ``folder_missing``, ``unknown_block`` (malformed
+    block id); an empty or malformed ``project_id`` or a missing ``block_id`` is HTTP 400.
+    """
+    pid = _dashboard_project_id(project_id)
+    raw_block = str(block_id).strip() if block_id is not None else ""
+    if not raw_block:
+        raise HTTPException(status_code=400, detail="block_id is required and must be a plain id")
+    folders, refusal = _dashboard_folders(pid)
+    if refusal is not None or not folders:
+        return {**(refusal or _dashboard_refusal(pid, "not_a_project", f"Project {pid} has no folder.")),
+                "block_id": raw_block, "history": []}
+    try:
+        return await asyncio.to_thread(_dashboard().dashboard_history, pid, raw_block)
+    except Exception as exc:
+        log.warning("project-command-center: dashboard history read failed for %s: %s", pid, exc)
+        return {"ok": False, "code": "upstream_error",
+                "error": f"The dashboard history for {folders[0]} could not be read.",
+                "block_id": raw_block, "history": []}
+
+
+@router.get("/dashboard/file")
+async def dashboard_file(project_id: Optional[str] = Query(
+        None, description="The board project id, e.g. p_..."),
+        path: Optional[str] = Query(None, description="A path relative to the project folder")) -> Any:
+    """Serve one artifact file inside the project folders for a block's ``source_url`` link.
+
+    ``path`` is relative to the project folder and must resolve inside one of its folders
+    (``..`` and symlinks are judged by their real target through ``handoff.inside``). Only a
+    regular file of at most 512 KiB is answered, with a media type from a fixed short list
+    (HTML, plain text, JSON, PNG/JPEG/GIF/WebP; anything else is an attachment) and
+    ``X-Content-Type-Options: nosniff``. Refusals are HTTP 200 JSON with ``ok: false`` and a
+    code: ``bad_path``, ``file_missing``, ``not_a_file``, ``file_too_large``,
+    ``not_a_project``, ``folder_missing``; a missing or malformed ``project_id`` or ``path``
+    is HTTP 400. Nothing is ever written.
+    """
+    pid = _dashboard_project_id(project_id)
+    if not path or not str(path).strip():
+        raise HTTPException(status_code=400, detail="path is required (relative to the project folder)")
+    folders, refusal = _dashboard_folders(pid)
+    if refusal is not None or not folders:
+        return refusal or _dashboard_refusal(pid, "not_a_project", f"Project {pid} has no folder.")
+    folder = folders[0]
+    try:
+        found = await asyncio.to_thread(_dashboard().read_source_file, str(folder),
+                                        [str(one) for one in folders], path)
+    except Exception as exc:
+        log.warning("project-command-center: dashboard file read failed for %s: %s", pid, exc)
+        return {"ok": False, "code": "upstream_error",
+                "error": f"The file {path!r} of {folder} could not be read.", "project_id": pid}
+    if not found.get("ok"):
+        return {"ok": False, "code": found.get("code") or "file_missing",
+                "error": found.get("error") or "file not found",
+                "project_id": pid, "path": str(path)}
+    name = str(found.get("name") or "")
+    suffix = Path(name).suffix.lower()
+    media = _SOURCE_MEDIA_TYPES.get(suffix, "application/octet-stream")
+    headers = {"X-Content-Type-Options": "nosniff"}
+    if media == "application/octet-stream":
+        safe_name = re.sub(r'[^A-Za-z0-9._-]', "_", name) or "artifact"
+        headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+    return Response(content=found.get("data") or b"", media_type=media, headers=headers)
+
+
+@router.get("/dashboard/export")
+async def dashboard_export(project_id: Optional[str] = Query(
+        None, description="The board project id, e.g. p_...")) -> Any:
+    """The project dashboard as one standalone HTML file: inline CSS, no external fonts or scripts.
+
+    Blocks carrying data render in ``priority`` order across every kind (``metrics``,
+    ``table``, ``list``, ``text``, ``markdown``); a project whose blocks carry no data at all
+    answers JSON ``{ok: false, code: "empty_dashboard"}`` with HTTP 200 instead of an empty
+    page. Refusals are HTTP 200 JSON with ``ok: false``: ``not_a_project``, ``folder_missing``,
+    ``bad_manifest``, ``empty_dashboard``; a missing or malformed ``project_id`` is HTTP 400.
+    The response is ``text/html; charset=utf-8`` with ``X-Content-Type-Options: nosniff``.
+    """
+    pid = _dashboard_project_id(project_id)
+    folders, refusal = _dashboard_folders(pid)
+    if refusal is not None or not folders:
+        return refusal or _dashboard_refusal(pid, "not_a_project", f"Project {pid} has no folder.")
+    folder = folders[0]
+    repo_payload = await _repo_read(folder)
+    try:
+        result = await asyncio.to_thread(
+            _dashboard().read_dashboard, pid, str(folder), repo_payload,
+            [str(one) for one in folders])
+    except Exception as exc:
+        log.warning("project-command-center: dashboard export failed for %s: %s", pid, exc)
+        return {"ok": False, "code": "upstream_error",
+                "error": f"The dashboard of {folder} could not be exported.", "project_id": pid}
+    if not result.get("ok"):
+        return result
+    try:
+        exported = await asyncio.to_thread(_dashboard().export_html, pid, result)
+    except Exception as exc:
+        log.warning("project-command-center: dashboard export render failed for %s: %s", pid, exc)
+        return {"ok": False, "code": "upstream_error",
+                "error": f"The dashboard of {folder} could not be exported.", "project_id": pid}
+    if not exported.get("ok"):
+        return {**exported, "path": str(folder), "fetched_at": result.get("fetched_at")}
+    return Response(content=str(exported["html"]).encode("utf-8"),
+                    media_type="text/html; charset=utf-8",
+                    headers={"X-Content-Type-Options": "nosniff",
+                             "Content-Disposition": f'inline; filename="dashboard-{pid}.html"'})
 
 
 @router.get("/dashboard/due")

@@ -325,3 +325,38 @@ test('a skill block shows its source badge, the skill name and the age; missing 
     'the skill name uses a theme text token')
   assert.doesNotMatch(styles, /#[0-9a-fA-F]{3,8}\b/, 'no hex colour in the dashboard styles')
 })
+
+test('source_url draws one link: https direct, relative through the plugin file route', () => {
+  const card = body('DashboardBlockCard')
+  const helper = body('dashSourceHref')
+  const styles = dashStyles()
+
+  assert.match(source, /const DASH_FILE_ROUTE = '\/api\/plugins\/project-command-center\/dashboard\/file'/,
+    'the plugin file route is one constant outside the card')
+  assert.match(card, /const sourceHref = dashSourceHref\(block, projectId\)/,
+    'the card asks the helper for the link')
+  assert.match(card, /jsx\('a', \{/, 'the card draws an anchor')
+  assert.match(card, /href: sourceHref/, 'the anchor href is the resolved source')
+  assert.match(card, /target: '_blank'/, 'the source opens beside the app')
+  assert.match(card, /rel: 'noreferrer'/, 'no referrer leaks to the artifact or the web')
+  assert.match(card, /style: S\.dashCardLink,/, 'the link uses its own style')
+  assert.match(card, /sourceHref\s*\n\s*\? jsx\('a'/, 'no anchor is drawn without a source')
+  assert.doesNotMatch(card, /result\.source_url/, 'a dropped result source_url is not resurrected')
+  assert.doesNotMatch(card, /(?:^|[^.\w])fetch\(/, 'the card never fetches for itself')
+  assert.doesNotMatch(card, /\/api\//, 'the route string is not in the card source')
+
+  assert.match(helper, /block && typeof block\.source_url === 'string' \? block\.source_url : ''/,
+    'only a string source_url counts and it comes from the filtered top-level field')
+  assert.doesNotMatch(helper, /result\.source_url/, 'a dropped result source_url is not resurrected')
+  assert.match(helper, /\/\^https\?:\\\/\\\/\/i\.test\(text\)/, 'an http(s) URL is accepted')
+  assert.match(helper, /return text/, 'an http(s) URL opens directly')
+  assert.match(helper, /text\.startsWith\('\/'\)/, 'an absolute path is refused')
+  assert.match(helper, /text\.split\(\/\[\\\\\/\]\/\)\.includes\('\.\.'\)/, 'a parent segment is refused')
+  assert.ok(helper.includes("return `${DASH_FILE_ROUTE}?project_id=${encodeURIComponent(projectId)}&path=${encodeURIComponent(text)}`"),
+    'a relative path opens through the plugin file route with encoded id and path')
+
+  assert.match(styles, /dashCardLink: \{[^}]*var\(--ui-text-tertiary\)/,
+    'the source link uses a theme text token')
+  assert.doesNotMatch(styles, /#[0-9a-fA-F]{3,8}\b/, 'no hex colour in the dashboard styles')
+  assert.doesNotMatch(styles, /rgb\(|rgba\(|hsl\(|hsla\(/, 'no raw colour function')
+})

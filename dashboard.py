@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html
 import importlib.util
 import json
 import logging
@@ -32,6 +33,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Optional
+from urllib.parse import urlencode
 
 try:  # POSIX only; tests and Linux desktop both have it
     import fcntl
@@ -71,6 +73,8 @@ MAX_LIST_ITEMS = 50
 MAX_TEXT_BYTES = 16 * 1024
 MAX_MARKDOWN_BYTES = 32 * 1024
 MAX_RUNS = 50
+MAX_HISTORY = 10
+MAX_SOURCE_FILE_BYTES = 512 * 1024
 ENVELOPE_KINDS = ("metrics", "table", "list", "text", "markdown")
 ENVELOPE_TONES = ("ok", "warn", "bad", "neutral")
 ENVELOPE_CHILD_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP",
@@ -513,6 +517,22 @@ def declared_block(block: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
+def _history_list(value: Any) -> list[dict[str, Any]]:
+    """At most ``MAX_HISTORY`` stored history rows, oldest first."""
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)][-MAX_HISTORY:]
+
+
+def _history_entry(at: str, status: str, result: Any) -> dict[str, Any]:
+    return {"at": at, "status": status, "result": result}
+
+
+def _history_append(existing: Any, record: dict[str, Any]) -> list[dict[str, Any]]:
+    """Append one attempt to a block's history; the oldest rows fall off past 10."""
+    return (_history_list(existing) + [record])[-MAX_HISTORY:]
+
+
 def _declared_state(block: dict[str, Any], cached: Any) -> dict[str, Any]:
     entry = declared_block(block)
     if (isinstance(cached, dict) and cached.get("source") == entry["source"]
@@ -527,6 +547,9 @@ def _declared_state(block: dict[str, Any], cached: Any) -> dict[str, Any]:
         entry["input_hash"] = cached.get("input_hash")
         if isinstance(cached.get("source_url"), str):
             entry["source_url"] = cached["source_url"]
+        elif (isinstance(cached.get("result"), dict)
+              and isinstance(cached["result"].get("source_url"), str)):
+            entry["source_url"] = cached["result"]["source_url"]
     else:
         entry["status"] = "missing"
         entry["error"] = None
@@ -1020,26 +1043,134 @@ def decorate_status(block: dict[str, Any], now: Any = None,
     return {**block, "status": "stale"}
 
 
+def read_source_file(folder: Any, folders: Any, rel_path: Any) -> dict[str, Any]:
+    """Serve one artifact file named by a block's relative ``source_url``.
+
+    The path is resolved inside the project's folders and judged by its real target
+    (``handoff.inside``): an absolute path, a ``..`` segment or a symlink that leaves the
+    folders is ``bad_path``; only a regular file of at most 512 KiB is read. Answer
+    ``{ok: True, path, name, size, data}`` or ``{ok: False, code, error}`` with ``code`` in
+    ``bad_path | file_missing | not_a_file | file_too_large``.
+    """
+    raw = rel_path.strip() if isinstance(rel_path, str) else ""
+    if not raw or "\x00" in raw:
+        return {"ok": False, "code": "bad_path", "error": "path is empty or malformed"}
+    if raw.startswith(("/", "\\")) or Path(raw).is_absolute():
+        return {"ok": False, "code": "bad_path",
+                "error": "path must be relative to the project folder"}
+    if any(part == ".." for part in raw.replace("\\", "/").split("/")):
+        return {"ok": False, "code": "bad_path",
+                "error": "path must stay inside the project folder"}
+    roots: list[Path] = []
+    for item in folders or [folder]:
+        try:
+            root = Path(item).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if root.is_dir():
+            roots.append(root)
+    for root in roots:
+        try:
+            resolved = (root / raw).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if not _inside_folder(resolved, root):
+            return {"ok": False, "code": "bad_path",
+                    "error": f"path {raw!r} resolves outside the project folder"}
+        if resolved.is_dir():
+            return {"ok": False, "code": "not_a_file",
+                    "error": f"{raw!r} is a directory, not a file"}
+        if not resolved.is_file():
+            continue
+        try:
+            size = resolved.stat().st_size
+        except OSError:
+            continue
+        if size > MAX_SOURCE_FILE_BYTES:
+            return {"ok": False, "code": "file_too_large",
+                    "error": f"{raw!r} is larger than 512 KiB"}
+        try:
+            data = resolved.read_bytes()
+        except OSError as exc:
+            return {"ok": False, "code": "file_missing",
+                    "error": f"{raw!r} could not be read: {exc.strerror or exc}"}
+        return {"ok": True, "path": str(resolved), "name": resolved.name,
+                "size": size, "data": data}
+    return {"ok": False, "code": "file_missing", "error": f"File not found: {raw}"}
+
+
+def _block_with_visible_source(block: dict[str, Any], folder: Any,
+                               folders: Any) -> dict[str, Any]:
+    """A response copy of *block* whose ``source_url`` is kept only when it is usable.
+
+    An ``http(s)`` URL is kept as is; a relative artifact path is kept only when it names
+    a file inside the project folders that the ``/dashboard/file`` route would serve (a
+    missing or escaping path is dropped, so the UI draws no dead link). The cache keeps
+    the raw URL; only the answer is filtered.
+    """
+    raw = block.get("source_url")
+    if not isinstance(raw, str) or not raw.strip():
+        return block
+    text = raw.strip()
+    if text.startswith(("https://", "http://")):
+        return block
+    found = read_source_file(folder, folders, text)
+    if found.get("ok"):
+        return block
+    return {key: value for key, value in block.items() if key != "source_url"}
+
+
+def dashboard_history(project_id: str, block_id: Any) -> dict[str, Any]:
+    """The stored ``history[]`` of one cached block (at most 10 rows, oldest first)."""
+    bid = block_id.strip() if isinstance(block_id, str) else ""
+    if not _BLOCK_ID_RE.fullmatch(bid):
+        return {"ok": False, "code": "unknown_block",
+                "error": f"Block {block_id!r} is not a valid block id.",
+                "block_id": bid, "history": []}
+    cache: dict[str, Any] = load_cache(project_id) or {}
+    raw_blocks = cache.get("blocks")
+    blocks: dict[str, Any] = raw_blocks if isinstance(raw_blocks, dict) else {}
+    raw_entry = blocks.get(bid)
+    entry: dict[str, Any] = raw_entry if isinstance(raw_entry, dict) else {}
+    return {"ok": True, "block_id": bid, "history": _history_list(entry.get("history"))}
+
+
 def _block_entry(block: dict[str, Any], old: Any, attempt: dict[str, Any], at: str,
                  input_hash: str) -> dict[str, Any]:
-    """The cached block row after one run; an error keeps the previous result beside it."""
+    """The cached block row after one run; an error keeps the previous result beside it.
+
+    Each attempt appends an ``{at, status, result}`` row to ``history[]`` (at most 10,
+    oldest dropped); a failed attempt records ``result: null`` and keeps the previous
+    value in the block's ``result`` field.
+    """
     entry = declared_block(block)
     entry["input_hash"] = input_hash
     entry["duration_ms"] = attempt.get("duration_ms", 0)
+    previous = old if isinstance(old, dict) else {}
     if attempt.get("status") == "ok":
         entry["status"] = "ok"
         entry["result"] = attempt.get("result")
         entry["error"] = None
         entry["updated_at"] = at
+        source_url = (attempt.get("result") or {}).get("source_url") if isinstance(
+            attempt.get("result"), dict) else None
+        if isinstance(source_url, str):
+            entry["source_url"] = source_url
+        entry["history"] = _history_append(
+            previous.get("history"), _history_entry(at, "ok", attempt.get("result")))
     else:
         entry["status"] = "error"
         entry["error"] = attempt.get("error")
-        previous = old.get("result") if isinstance(old, dict) else None
-        if previous is not None:
-            entry["result"] = previous
-            entry["updated_at"] = (old.get("updated_at") if isinstance(old, dict) else None) or at
+        old_result = previous.get("result")
+        if old_result is not None:
+            entry["result"] = old_result
+            entry["updated_at"] = previous.get("updated_at") or at
+            if isinstance(previous.get("source_url"), str):
+                entry["source_url"] = previous["source_url"]
         else:
             entry["updated_at"] = at
+        entry["history"] = _history_append(
+            previous.get("history"), _history_entry(at, "error", None))
     return entry
 
 
@@ -1203,6 +1334,10 @@ def accept_block(project_id: str, folder: Any, folders: Any, block_id: Any,
     entry["input_hash"] = _block_input_hash(match, folder, manifest)
     if isinstance(envelope.get("source_url"), str):
         entry["source_url"] = envelope["source_url"]
+    prior_raw = cache_blocks.get(bid)
+    prior_entry: dict[str, Any] = prior_raw if isinstance(prior_raw, dict) else {}
+    entry["history"] = _history_append(
+        prior_entry.get("history"), _history_entry(now, "ok", envelope))
     cache_blocks[bid] = entry
     raw_runs = cache.get("runs")
     runs: list[dict[str, Any]] = list(raw_runs) if isinstance(raw_runs, list) else []
@@ -1347,12 +1482,29 @@ def _dashboard_view(project_id: str, folder: Any, repo: Any, folders: Any = None
         manifest_cache = {"path": manifest.get("path"), "mtime": manifest.get("mtime"),
                           "sha": manifest.get("sha")}
     if save:
+        cache_blocks: dict[str, Any] = {}
+        for block in blocks:
+            stored = dict(block)
+            prior_raw = cached_blocks.get(block["id"])
+            prior = prior_raw if isinstance(prior_raw, dict) else {}
+            prior_history = _history_list(prior.get("history"))
+            if block.get("source") == "builtin" and block.get("status") == "ok":
+                unchanged = (prior.get("source") == "builtin" and prior.get("status") == "ok"
+                             and prior.get("input_hash") == block.get("input_hash"))
+                if unchanged and prior_history:
+                    stored["history"] = prior_history
+                else:
+                    stored["history"] = _history_append(prior_history, _history_entry(
+                        str(block.get("updated_at") or now_iso), "ok", block.get("result")))
+            elif prior_history:
+                stored["history"] = prior_history
+            cache_blocks[block["id"]] = stored
         cache = {
             "version": CACHE_VERSION,
             "project_id": project_id,
             "path": path,
             "manifest": manifest_cache,
-            "blocks": {block["id"]: block for block in blocks},
+            "blocks": cache_blocks,
             "runs": runs,
             "fetched_at": now_iso,
         }
@@ -1373,7 +1525,7 @@ def _dashboard_view(project_id: str, folder: Any, repo: Any, folders: Any = None
         if reason:
             reasons[block["id"]] = reason
             block = decorate_status(block, now_iso, current)
-        shown.append(block)
+        shown.append(_block_with_visible_source(block, folder, roots))
     return ({"ok": True, "project_id": project_id, "path": path,
              "manifest": _manifest_summary(manifest), "blocks": shown,
              "fetched_at": now_iso}, reasons)
@@ -1425,3 +1577,314 @@ def due_blocks(project_id: str, folder: Any, repo: Any, folders: Any = None,
             due.append({"id": block_id, "reason": reasons[block_id]})
     return {"ok": True, "project_id": project_id, "path": result.get("path"),
             "due": due, "fetched_at": result.get("fetched_at")}
+
+
+# --- Standalone HTML export ---------------------------------------------------
+#
+# One file with inline CSS and no external fonts or scripts, built from the same
+# blocks ``GET /dashboard`` serves: every kind, in ``priority`` order.
+
+_EXPORT_CSS = """
+:root {
+  color-scheme: dark;
+  --bg: #0e1116;
+  --panel: #151a21;
+  --panel-2: #1b222c;
+  --line: #2a333f;
+  --text: #d8e0ea;
+  --muted: #8b98a8;
+  --faint: #64707f;
+  --ok: #5bd18a;
+  --warn: #e3a75b;
+  --bad: #ef6b6b;
+  --accent: #7aa2f7;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); }
+body {
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-size: 14px; line-height: 1.5;
+}
+main { max-width: 1080px; margin: 0 auto; padding: 28px 20px 40px; }
+header.page { max-width: 1080px; margin: 0 auto; padding: 32px 20px 8px; }
+.kicker { font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--faint); }
+h1 { font-size: 22px; margin: 6px 0 4px; font-weight: 650; }
+.meta { font-size: 12px; color: var(--muted); word-break: break-all; }
+section.block {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  padding: 14px 16px; margin: 14px 0; }
+.block-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.block-head h2 { font-size: 15px; margin: 0; font-weight: 600; }
+.badge {
+  font-size: 10px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted);
+  border: 1px solid var(--line); border-radius: 999px; padding: 1px 7px; }
+.metrics { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
+.metric { background: var(--panel-2); border-radius: 7px; padding: 8px 10px; display: flex; flex-direction: column; gap: 2px; }
+.metric .label { font-size: 11px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.metric .value { font-size: 15px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; }
+.metric .hint { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ok { color: var(--ok); }
+.warn { color: var(--warn); }
+.bad { color: var(--bad); }
+.neutral { color: var(--text); }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; font-weight: 500; font-size: 11px; color: var(--faint); padding: 5px 12px 5px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 5px 12px 5px 0; border-bottom: 1px solid var(--panel-2); vertical-align: top; }
+ul.list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; }
+ul.list li { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+ul.list .hint { font-size: 11px; color: var(--faint); }
+.text { white-space: pre-wrap; word-break: break-word; }
+.markdown { word-break: break-word; }
+.markdown h3, .markdown h4, .markdown h5 { margin: 12px 0 6px; font-size: 14px; }
+.markdown p { margin: 6px 0; }
+.markdown ul, .markdown ol { margin: 6px 0; padding-left: 20px; }
+.markdown code { background: var(--panel-2); border-radius: 4px; padding: 1px 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+.markdown pre.code { background: var(--panel-2); border-radius: 7px; padding: 10px; overflow-x: auto; }
+.markdown pre.code code { background: none; padding: 0; }
+.empty { color: var(--faint); margin: 4px 0; }
+.block-foot { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-top: 10px; font-size: 11px; color: var(--faint); }
+.block-foot a { color: var(--accent); text-decoration: none; }
+.block-foot a:hover { text-decoration: underline; }
+.block-error { color: var(--bad); font-size: 12px; margin-top: 8px; }
+footer.page { max-width: 1080px; margin: 0 auto; padding: 0 20px 28px; font-size: 11px; color: var(--faint); }
+""".strip()
+
+
+def _esc(value: Any) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _tone_class(value: Any) -> str:
+    return value if isinstance(value, str) and value in ENVELOPE_TONES else "neutral"
+
+
+def _inline_code(escaped: str) -> str:
+    return re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+
+
+def _markdown_html(markdown: str) -> str:
+    """A small markdown subset rendered safely: everything is escaped before tags are added."""
+    out: list[str] = []
+    paragraph: list[str] = []
+
+    def flush_paragraph() -> None:
+        if paragraph:
+            text = "<br>".join(_inline_code(_esc(line)) for line in paragraph)
+            out.append(f"<p>{text}</p>")
+            paragraph.clear()
+
+    list_tag: Optional[str] = None
+
+    def close_list() -> None:
+        nonlocal list_tag
+        if list_tag:
+            out.append(f"</{list_tag}>")
+            list_tag = None
+
+    in_code = False
+    for raw in markdown.splitlines():
+        line = raw.rstrip()
+        if line.strip().startswith("```"):
+            flush_paragraph()
+            close_list()
+            if in_code:
+                out.append("</code></pre>")
+                in_code = False
+            else:
+                out.append('<pre class="code"><code>')
+                in_code = True
+            continue
+        if in_code:
+            out.append(_esc(line) + "\n")
+            continue
+        stripped = line.strip()
+        if not stripped:
+            flush_paragraph()
+            close_list()
+            continue
+        heading = re.match(r"^(#{1,3})\s+(.*)$", stripped)
+        if heading:
+            flush_paragraph()
+            close_list()
+            level = len(heading.group(1)) + 2
+            out.append(f"<h{level}>{_inline_code(_esc(heading.group(2)))}</h{level}>")
+            continue
+        unordered = re.match(r"^[-*]\s+(.*)$", stripped)
+        ordered = re.match(r"^\d+[.)]\s+(.*)$", stripped)
+        if unordered or ordered:
+            flush_paragraph()
+            tag = "ul" if unordered else "ol"
+            if list_tag != tag:
+                close_list()
+                out.append(f"<{tag}>")
+                list_tag = tag
+            item = (unordered or ordered).group(1)
+            out.append(f"<li>{_inline_code(_esc(item))}</li>")
+            continue
+        paragraph.append(stripped)
+    flush_paragraph()
+    close_list()
+    if in_code:
+        out.append("</code></pre>")
+    return "\n".join(out)
+
+
+def _export_block_body(block: dict[str, Any]) -> str:
+    result = block.get("result") if isinstance(block.get("result"), dict) else {}
+    kind = str(result.get("kind") or block.get("kind") or "metrics")
+    data = result.get("data") if isinstance(result.get("data"), dict) else {}
+    if kind == "metrics":
+        items = [item for item in data.get("items") or [] if isinstance(item, dict)][:MAX_METRIC_ITEMS]
+        if not items:
+            return '<p class="empty">No metrics</p>'
+        cards: list[str] = []
+        for item in items:
+            hint = ""
+            if item.get("hint") is not None:
+                hint = f'<span class="hint">{_esc(item.get("hint"))}</span>'
+            cards.append(
+                '<div class="metric">'
+                f'<span class="label">{_esc(item.get("label"))}</span>'
+                f'<span class="value {_tone_class(item.get("tone"))}">{_esc(item.get("value"))}</span>'
+                f"{hint}</div>")
+        return f'<div class="metrics">{"".join(cards)}</div>'
+    if kind == "table":
+        columns = [str(column) for column in (data.get("columns") or [])][:MAX_TABLE_COLUMNS]
+        rows = [row for row in (data.get("rows") or []) if isinstance(row, list)][:MAX_TABLE_ROWS]
+        if not rows:
+            return f'<p class="empty">{_esc(data.get("empty") or "No rows")}</p>'
+        head = "".join(f"<th>{_esc(column)}</th>" for column in columns)
+        body_rows: list[str] = []
+        width = len(columns) or MAX_TABLE_COLUMNS
+        for row in rows:
+            cells = "".join(f"<td>{_esc(cell)}</td>" for cell in row[:width])
+            body_rows.append(f"<tr>{cells}</tr>")
+        return (f'<div class="table-wrap"><table><thead><tr>{head}</tr></thead>'
+                f'<tbody>{"".join(body_rows)}</tbody></table></div>')
+    if kind == "list":
+        items = list(data.get("items") or [])[:MAX_LIST_ITEMS]
+        if not items:
+            return f'<p class="empty">{_esc(data.get("empty") or "No items")}</p>'
+        rows_out: list[str] = []
+        for item in items:
+            entry = item if isinstance(item, dict) else {"text": item}
+            hint = ""
+            if entry.get("hint") is not None:
+                hint = f'<span class="hint">{_esc(entry.get("hint"))}</span>'
+            rows_out.append(
+                f'<li><span class="{_tone_class(entry.get("tone"))}">'
+                f'{_esc(entry.get("text"))}</span>{hint}</li>')
+        return f'<ul class="list">{"".join(rows_out)}</ul>'
+    if kind == "text":
+        text = data.get("text") if isinstance(data.get("text"), str) else ""
+        if not text:
+            return f'<p class="empty">{_esc(data.get("empty") or "No text")}</p>'
+        return f'<div class="text">{_esc(text)}</div>'
+    if kind == "markdown":
+        markdown = data.get("markdown") if isinstance(data.get("markdown"), str) else ""
+        if not markdown:
+            return f'<p class="empty">{_esc(data.get("empty") or "No content")}</p>'
+        return f'<div class="markdown">{_markdown_html(markdown)}</div>'
+    return f'<p class="empty">Unknown block kind: {_esc(kind)}</p>'
+
+
+def _export_source_href(block: dict[str, Any], project_id: str) -> str:
+    raw = block.get("source_url")
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    text = raw.strip()
+    if text.startswith(("https://", "http://")):
+        return text
+    query = urlencode({"project_id": project_id, "path": text})
+    return f"/api/plugins/project-command-center/dashboard/file?{query}"
+
+
+def _block_has_data(block: dict[str, Any]) -> bool:
+    result = block.get("result")
+    if not isinstance(result, dict):
+        return False
+    if result.get("kind") not in ENVELOPE_KINDS:
+        return False
+    data = result.get("data")
+    return isinstance(data, dict) and bool(data)
+
+
+def render_dashboard_html(project_id: str, dashboard: dict[str, Any],
+                          blocks: Optional[list[dict[str, Any]]] = None) -> str:
+    """Render the whole dashboard as one standalone HTML document (inline CSS, no scripts)."""
+    candidates = [block for block in (blocks if blocks is not None
+                                      else dashboard.get("blocks") or []) if isinstance(block, dict)]
+    shown = sorted(candidates, key=_priority)
+    generated = str(dashboard.get("fetched_at") or _now_iso())
+    path = str(dashboard.get("path") or "")
+    title = f"Dashboard — {project_id}"
+    sections: list[str] = []
+    for block in shown:
+        block_id = str(block.get("id") or "")
+        title_text = str(block.get("title") or block_id or "Block")
+        source = str(block.get("source") or "builtin")
+        result = block.get("result") if isinstance(block.get("result"), dict) else {}
+        kind = str(result.get("kind") or block.get("kind") or "metrics")
+        href = _export_source_href(block, project_id)
+        foot_parts: list[str] = []
+        if block.get("updated_at"):
+            foot_parts.append(f'<span>updated {_esc(block.get("updated_at"))}</span>')
+        if block.get("status") == "stale":
+            foot_parts.append('<span class="badge">stale</span>')
+        if href:
+            foot_parts.append(f'<a href="{_esc(href)}" target="_blank" rel="noreferrer">Source</a>')
+        error_html = ""
+        if block.get("error"):
+            error_html = f'<div class="block-error">{_esc(block.get("error"))}</div>'
+        foot_html = (f'<div class="block-foot">{"".join(foot_parts)}</div>'
+                     if foot_parts else "")
+        sections.append(
+            '<section class="block">'
+            '<div class="block-head">'
+            f'<h2>{_esc(title_text)}</h2>'
+            f'<span class="badge">{_esc(source)}</span>'
+            f'<span class="badge">{_esc(kind)}</span>'
+            "</div>"
+            f"{_export_block_body(block)}"
+            f"{error_html}"
+            f"{foot_html}"
+            "</section>")
+    meta = f"project {project_id}"
+    if path:
+        meta += f" · {path}"
+    meta += f" · generated {generated}"
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{_esc(title)}</title>\n"
+        f"<style>\n{_EXPORT_CSS}\n</style>\n"
+        "</head>\n"
+        "<body>\n"
+        '<header class="page">\n'
+        '<div class="kicker">Project dashboard</div>\n'
+        f"<h1>{_esc(project_id)}</h1>\n"
+        f'<div class="meta">{_esc(meta)}</div>\n'
+        "</header>\n"
+        "<main>\n"
+        + "\n".join(sections) + "\n"
+        "</main>\n"
+        '<footer class="page">Generated by Project Command Center — standalone file, inline styles, no scripts.</footer>\n'
+        "</body>\n"
+        "</html>\n"
+    )
+
+
+def export_html(project_id: str, dashboard: dict[str, Any]) -> dict[str, Any]:
+    """The export answer: ``{ok: True, html}`` or ``empty_dashboard`` when no block has data."""
+    blocks = [block for block in dashboard.get("blocks") or [] if isinstance(block, dict)]
+    with_data = [block for block in blocks if _block_has_data(block)]
+    if not with_data:
+        return {"ok": False, "code": "empty_dashboard",
+                "error": "The dashboard has no blocks with data to export.",
+                "project_id": project_id, "blocks": []}
+    return {"ok": True, "html": render_dashboard_html(project_id, dashboard, with_data),
+            "blocks": [str(block.get("id") or "") for block in sorted(with_data, key=_priority)]}

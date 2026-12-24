@@ -1293,6 +1293,374 @@ def main() -> int:
           and bad_manifest_push.get("code") == "bad_manifest",
           bad_manifest_push.get("code"))
 
+    # --- IMP-108: history, source_url links, file route, HTML export ---------
+    section("IMP-108: history[], /dashboard/history, source_url, /dashboard/file, /dashboard/export")
+    histproj = SCRATCH / "histproj"
+    (histproj / "scripts").mkdir(parents=True)
+    (histproj / ".hermes").mkdir(parents=True)
+    hist_script = histproj / "scripts" / "count.sh"
+    hist_script.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' '{\"v\":1,\"kind\":\"text\",\"data\":{\"text\":\"value\"}}'\n",
+        encoding="utf-8")
+    hist_script.chmod(0o755)
+    bad_hist_script = histproj / "scripts" / "bad.sh"
+    bad_hist_script.write_text("#!/bin/sh\necho boom >&2\nexit 2\n", encoding="utf-8")
+    bad_hist_script.chmod(0o755)
+    (histproj / ".hermes" / "dashboard.toml").write_text(
+        'version = 1\n\n'
+        '[[blocks]]\n'
+        'id = "count"\n'
+        'title = "Count"\n'
+        'kind = "text"\n'
+        'source = "script"\n'
+        'command = ["scripts/count.sh"]\n'
+        'priority = 10\n\n'
+        '[[blocks]]\n'
+        'id = "bad"\n'
+        'title = "Bad"\n'
+        'kind = "text"\n'
+        'source = "script"\n'
+        'command = ["scripts/bad.sh"]\n'
+        'priority = 20\n',
+        encoding="utf-8")
+    store.set_projects([
+        {"id": "p_hist", "label": "History", "paths": [str(histproj)]},
+        {"id": "p_hist_gone", "label": "Gone", "paths": [str(SCRATCH / "gone")]},
+        {"id": "p_skill", "label": "Skill", "paths": [str(skproj)]},
+        {"id": "p_repo", "label": "Repo", "paths": [str(repo)]},
+    ])
+    fresh_hist = client.get("/dashboard", params={"project_id": "p_hist"}).json()
+    fresh_blocks = {block["id"]: block for block in fresh_hist.get("blocks", [])}
+    check("a block before its first run has no history in GET /dashboard",
+          fresh_blocks.get("count", {}).get("status") == "missing"
+          and "history" not in fresh_blocks.get("count", {}), fresh_blocks.get("count"))
+    hist_before = client.get("/dashboard/history", params={
+        "project_id": "p_hist", "block_id": "count"}).json()
+    check("GET /dashboard/history is empty before any run",
+          hist_before == {"ok": True, "block_id": "count", "history": []}, hist_before)
+
+    for _ in range(2):
+        client.post("/dashboard/refresh", json={"project_id": "p_hist", "block_id": "count"})
+    hist_cache = (dashboard.load_cache("p_hist") or {}).get("blocks", {}).get("count", {})
+    hist_rows = hist_cache.get("history", [])
+    check("two refreshes leave two {at,status,result} history rows",
+          len(hist_rows) == 2
+          and all(set(row) == {"at", "status", "result"} for row in hist_rows)
+          and all(row.get("status") == "ok" and row.get("result", {}).get("kind") == "text"
+                  for row in hist_rows)
+          and all(isinstance(row.get("at"), str) and row["at"] for row in hist_rows), hist_rows)
+    hist_route = client.get("/dashboard/history", params={
+        "project_id": "p_hist", "block_id": "count"}).json()
+    check("GET /dashboard/history answers the cached rows",
+          hist_route.get("ok") is True and hist_route.get("block_id") == "count"
+          and hist_route.get("history") == hist_rows, hist_route)
+    hist_dash = client.get("/dashboard", params={"project_id": "p_hist"}).json()
+    check("GET /dashboard blocks do not carry history",
+          all("history" not in block for block in hist_dash.get("blocks", [])),
+          [list(block) for block in hist_dash.get("blocks", [])])
+
+    client.post("/dashboard/refresh", json={"project_id": "p_hist", "block_id": "count"})
+    three = (dashboard.load_cache("p_hist") or {}).get("blocks", {}).get("count", {}).get("history", [])
+    check("a third refresh appends a third history row", len(three) == 3, len(three))
+
+    seeded_hist = dashboard.load_cache("p_hist") or {}
+    seeded_hist["blocks"]["count"]["history"] = [
+        {"at": f"old-{index}", "status": "ok",
+         "result": {"v": 1, "kind": "text", "data": {"text": f"old {index}"}}}
+        for index in range(10)
+    ]
+    dashboard.save_cache("p_hist", seeded_hist)
+    client.post("/dashboard/refresh", json={"project_id": "p_hist", "block_id": "count"})
+    trimmed_history = (dashboard.load_cache("p_hist") or {}).get("blocks", {}).get("count", {}).get("history", [])
+    check("history is capped at 10 and drops the oldest row",
+          len(trimmed_history) == 10 and trimmed_history[0].get("at") == "old-1"
+          and trimmed_history[-1].get("status") == "ok"
+          and trimmed_history[-1].get("result", {}).get("data", {}).get("text") == "value",
+          [row.get("at") for row in trimmed_history])
+
+    client.post("/dashboard/refresh", json={"project_id": "p_hist", "block_id": "bad"})
+    bad_rows = (dashboard.load_cache("p_hist") or {}).get("blocks", {}).get("bad", {}).get("history", [])
+    check("a failed run records an error row with no result",
+          len(bad_rows) == 1 and bad_rows[0].get("status") == "error"
+          and bad_rows[0].get("result") is None, bad_rows)
+
+    skill_hist = (dashboard.load_cache("p_skill") or {}).get("blocks", {}).get("next", {}).get("history", [])
+    check("skill pushes record history rows with the pushed envelope",
+          len(skill_hist) >= 2 and all(row.get("status") == "ok" for row in skill_hist)
+          and "repushed" in json.dumps(skill_hist[-1].get("result", {})), skill_hist[-1])
+    skill_hist_route = client.get("/dashboard/history", params={
+        "project_id": "p_skill", "block_id": "next"}).json()
+    check("GET /dashboard/history serves a skill block's history",
+          skill_hist_route.get("ok") is True and skill_hist_route.get("history") == skill_hist,
+          skill_hist_route.get("history"))
+
+    repo_git_before = (dashboard.load_cache("p_repo") or {}).get("blocks", {}).get("git", {}).get("history", [])
+    client.get("/dashboard", params={"project_id": "p_repo"})
+    repo_git_after = (dashboard.load_cache("p_repo") or {}).get("blocks", {}).get("git", {}).get("history", [])
+    client.get("/dashboard", params={"project_id": "p_repo"})
+    repo_git_again = (dashboard.load_cache("p_repo") or {}).get("blocks", {}).get("git", {}).get("history", [])
+    check("a builtin block records its value once and does not repeat it while unchanged",
+          len(repo_git_after) == len(repo_git_again)
+          and len(repo_git_after) == max(len(repo_git_before), 1)
+          and repo_git_again[-1].get("status") == "ok", (len(repo_git_before), len(repo_git_after)))
+    repo_gates_before = (dashboard.load_cache("p_repo") or {}).get("blocks", {}).get("gates", {})
+    write_gates(repo, {"verify": {"status": "ok", "exit_code": 0, "summary": "507 reopened again"}})
+    client.get("/dashboard", params={"project_id": "p_repo"})
+    repo_gates_changed = (dashboard.load_cache("p_repo") or {}).get("blocks", {}).get("gates", {}).get("history", [])
+    check("a changed builtin value appends one history row",
+          len(repo_gates_changed) >= 2
+          and repo_gates_changed[-1].get("result", {}).get("data", {}).get("items", [{}])[0].get("hint")
+          == "507 reopened again",
+          (repo_gates_changed[-2:], repo_gates_before.get("status")))
+
+    check("GET /dashboard/history without block_id is 400",
+          client.get("/dashboard/history", params={"project_id": "p_hist"}).status_code == 400)
+    bad_hist_id = client.get("/dashboard/history", params={
+        "project_id": "p_hist", "block_id": "../x"}).json()
+    check("GET /dashboard/history with a malformed block_id is unknown_block",
+          bad_hist_id.get("ok") is False and bad_hist_id.get("code") == "unknown_block",
+          bad_hist_id.get("code"))
+    check("GET /dashboard/history for an unknown block id is ok with empty history",
+          client.get("/dashboard/history", params={
+              "project_id": "p_hist", "block_id": "ghost"}).json()
+          == {"ok": True, "block_id": "ghost", "history": []})
+    gone_hist = client.get("/dashboard/history", params={
+        "project_id": "p_hist_gone", "block_id": "count"}).json()
+    check("GET /dashboard/history for a gone folder is folder_missing",
+          gone_hist.get("ok") is False and gone_hist.get("code") == "folder_missing"
+          and gone_hist.get("history") == [], gone_hist.get("code"))
+    check("GET /dashboard/history with a malformed project_id is 400",
+          client.get("/dashboard/history", params={
+              "project_id": "../etc", "block_id": "count"}).status_code == 400)
+
+    # source_url: https, existing relative file, missing/dir/oversize/outside
+    srcproj = SCRATCH / "srcproj"
+    (srcproj / "scripts").mkdir(parents=True)
+    (srcproj / ".hermes").mkdir(parents=True)
+    (srcproj / "artifacts").mkdir(parents=True)
+    (srcproj / "artifacts" / "report.html").write_text(
+        "<!DOCTYPE html><title>report</title><p>artifact body</p>\n", encoding="utf-8")
+    (srcproj / "artifacts" / "notes.md").write_text("# notes\nplain text\n", encoding="utf-8")
+    (srcproj / "artifacts" / "dir").mkdir()
+    (srcproj / "artifacts" / "big.txt").write_text("x" * (512 * 1024 + 1), encoding="utf-8")
+    secret_outside = outside / "secret.txt"
+    secret_outside.write_text("do not serve\n", encoding="utf-8")
+    (srcproj / "artifacts" / "link.txt").symlink_to(secret_outside)
+    src_script = srcproj / "scripts" / "src.sh"
+    src_script.write_text(
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        "  https) url='https://example.com/report' ;;\n"
+        "  rel) url='artifacts/report.html' ;;\n"
+        "  missing) url='artifacts/nope.html' ;;\n"
+        "  dir) url='artifacts/dir' ;;\n"
+        "  big) url='artifacts/big.txt' ;;\n"
+        "  escape) url='artifacts/link.txt' ;;\n"
+        "esac\n"
+        "printf '{\"v\":1,\"kind\":\"text\",\"data\":{\"text\":\"%s\"},\"source_url\":\"%s\"}\\n' \"$1\" \"$url\"\n",
+        encoding="utf-8")
+    src_script.chmod(0o755)
+    src_names = ("https", "rel", "missing", "dir", "big", "escape")
+    (srcproj / ".hermes" / "dashboard.toml").write_text(
+        'version = 1\n\n'
+        + "".join(
+            '[[blocks]]\n'
+            f'id = "{name}"\n'
+            f'title = "{name.title()}"\n'
+            'kind = "text"\n'
+            'source = "script"\n'
+            f'command = ["scripts/src.sh", "{name}"]\n'
+            f'priority = {(index + 1) * 10}\n\n'
+            for index, name in enumerate(src_names)
+        ),
+        encoding="utf-8")
+    store.set_projects([
+        {"id": "p_src", "label": "Source", "paths": [str(srcproj)]},
+        {"id": "p_hist_gone", "label": "Gone", "paths": [str(SCRATCH / "gone")]},
+    ])
+    src_refresh = client.post("/dashboard/refresh", json={"project_id": "p_src"}).json()
+    check("the source_url fixture blocks all run ok",
+          src_refresh.get("ok") is True and src_refresh.get("ran") == list(src_names)
+          and src_refresh.get("errors") == {}, (src_refresh.get("ran"), src_refresh.get("errors")))
+    src_dash = client.get("/dashboard", params={"project_id": "p_src"}).json()
+    src_blocks = {block["id"]: block for block in src_dash.get("blocks", [])}
+    check("an https source_url is served as is in GET /dashboard",
+          src_blocks.get("https", {}).get("source_url") == "https://example.com/report",
+          src_blocks.get("https", {}).get("source_url"))
+    check("a relative source_url of an existing file is served",
+          src_blocks.get("rel", {}).get("source_url") == "artifacts/report.html",
+          src_blocks.get("rel", {}).get("source_url"))
+    for name in ("missing", "dir", "big", "escape"):
+        check(f"a relative source_url that cannot be served is dropped ({name})",
+              "source_url" not in src_blocks.get(name, {}),
+              src_blocks.get(name, {}).get("source_url"))
+    src_cache = (dashboard.load_cache("p_src") or {}).get("blocks", {})
+    check("the cache keeps the raw source_url even when the response drops it",
+          src_cache.get("missing", {}).get("source_url") == "artifacts/nope.html",
+          src_cache.get("missing", {}).get("source_url"))
+
+    file_ok = client.get("/dashboard/file", params={"project_id": "p_src", "path": "artifacts/report.html"})
+    check("GET /dashboard/file serves an html artifact with text/html; charset=utf-8",
+          file_ok.status_code == 200
+          and file_ok.headers.get("content-type") == "text/html; charset=utf-8"
+          and file_ok.headers.get("x-content-type-options") == "nosniff"
+          and "artifact body" in file_ok.text,
+          (file_ok.status_code, file_ok.headers.get("content-type")))
+    md_file = client.get("/dashboard/file", params={"project_id": "p_src", "path": "artifacts/notes.md"})
+    check("GET /dashboard/file serves a markdown artifact as plain text",
+          md_file.status_code == 200
+          and md_file.headers.get("content-type") == "text/plain; charset=utf-8"
+          and "plain text" in md_file.text, md_file.headers.get("content-type"))
+    dir_file = client.get("/dashboard/file", params={"project_id": "p_src", "path": "artifacts/dir"}).json()
+    check("GET /dashboard/file refuses a directory as not_a_file",
+          dir_file.get("ok") is False and dir_file.get("code") == "not_a_file", dir_file.get("code"))
+    big_file = client.get("/dashboard/file", params={"project_id": "p_src", "path": "artifacts/big.txt"}).json()
+    check("GET /dashboard/file refuses a file over 512 KiB as file_too_large",
+          big_file.get("ok") is False and big_file.get("code") == "file_too_large",
+          big_file.get("code"))
+    missing_file = client.get("/dashboard/file", params={
+        "project_id": "p_src", "path": "artifacts/nope.html"}).json()
+    check("GET /dashboard/file reports a missing file as file_missing",
+          missing_file.get("ok") is False and missing_file.get("code") == "file_missing",
+          missing_file.get("code"))
+    for label, raw_path in (
+        ("parent traversal", "../outside/secret.txt"),
+        ("absolute path", str(outside / "secret.txt")),
+        ("symlink outside", "artifacts/link.txt"),
+    ):
+        escaped_file = client.get("/dashboard/file", params={
+            "project_id": "p_src", "path": raw_path}).json()
+        check(f"GET /dashboard/file refuses {label} as bad_path",
+              escaped_file.get("ok") is False and escaped_file.get("code") == "bad_path"
+              and "do not serve" not in json.dumps(escaped_file), escaped_file.get("code"))
+    check("GET /dashboard/file without path is 400",
+          client.get("/dashboard/file", params={"project_id": "p_src"}).status_code == 400)
+    check("GET /dashboard/file with malformed project_id is 400",
+          client.get("/dashboard/file", params={
+              "project_id": "../etc", "path": "artifacts/notes.md"}).status_code == 400)
+    file_gone = client.get("/dashboard/file", params={
+        "project_id": "p_hist_gone", "path": "artifacts/notes.md"}).json()
+    check("GET /dashboard/file for a gone folder is folder_missing",
+          file_gone.get("ok") is False and file_gone.get("code") == "folder_missing",
+          file_gone.get("code"))
+
+    # HTML export: all five kinds, priority order, standalone, empty_dashboard
+    expproj = SCRATCH / "expproj"
+    (expproj / "scripts").mkdir(parents=True)
+    (expproj / ".hermes").mkdir(parents=True)
+    exp_script = expproj / "scripts" / "kind.sh"
+    exp_script.write_text(
+        r"""#!/bin/sh
+case "$1" in
+  metrics) printf '%s\n' '{"v":1,"title":"Metrics","kind":"metrics","data":{"items":[{"label":"verify","value":"EXIT=0","tone":"ok","hint":"507 passed"},{"label":"dirty","value":"2 changed","tone":"warn"}]}}' ;;
+  table) printf '%s\n' '{"v":1,"title":"Table","kind":"table","data":{"columns":["Name","State"],"rows":[["cella","ok"],["cellb","warn"]]}}' ;;
+  list) printf '%s\n' '{"v":1,"title":"List","kind":"list","data":{"items":[{"text":"first item","hint":"hint one"},"second item"]}}' ;;
+  text) printf '%s\n' '{"v":1,"title":"Text","kind":"text","data":{"text":"a < b & c"}}' ;;
+  markdown) printf '%s\n' '{"v":1,"title":"Markdown","kind":"markdown","data":{"markdown":"## Next\n\n- ship IMP-108\n- keep it short"}}' ;;
+esac
+""",
+        encoding="utf-8")
+    exp_script.chmod(0o755)
+    (expproj / ".hermes" / "dashboard.toml").write_text(
+        'version = 1\n\n'
+        '[[blocks]]\n'
+        'id = "never"\n'
+        'title = "Never"\n'
+        'kind = "markdown"\n'
+        'source = "skill"\n'
+        'skill = "project-dashboard"\n'
+        'priority = 1\n\n'
+        '[[blocks]]\n'
+        'id = "markdown"\n'
+        'title = "Markdown"\n'
+        'kind = "markdown"\n'
+        'source = "script"\n'
+        'command = ["scripts/kind.sh", "markdown"]\n'
+        'priority = 50\n\n'
+        '[[blocks]]\n'
+        'id = "metrics"\n'
+        'title = "Metrics"\n'
+        'kind = "metrics"\n'
+        'source = "script"\n'
+        'command = ["scripts/kind.sh", "metrics"]\n'
+        'priority = 10\n\n'
+        '[[blocks]]\n'
+        'id = "table"\n'
+        'title = "Table"\n'
+        'kind = "table"\n'
+        'source = "script"\n'
+        'command = ["scripts/kind.sh", "table"]\n'
+        'priority = 20\n\n'
+        '[[blocks]]\n'
+        'id = "list"\n'
+        'title = "List"\n'
+        'kind = "list"\n'
+        'source = "script"\n'
+        'command = ["scripts/kind.sh", "list"]\n'
+        'priority = 30\n\n'
+        '[[blocks]]\n'
+        'id = "text"\n'
+        'title = "Text"\n'
+        'kind = "text"\n'
+        'source = "script"\n'
+        'command = ["scripts/kind.sh", "text"]\n'
+        'priority = 40\n',
+        encoding="utf-8")
+    store.set_projects([
+        {"id": "p_export", "label": "Export", "paths": [str(expproj)]},
+        {"id": "p_export_gone", "label": "Gone", "paths": [str(SCRATCH / "gone")]},
+        {"id": "p_plain", "label": "Plain", "paths": [str(plain)]},
+    ])
+    exp_refresh = client.post("/dashboard/refresh", json={"project_id": "p_export"}).json()
+    check("the export fixture runs all five kind blocks",
+          exp_refresh.get("ok") is True and exp_refresh.get("errors") == {}
+          and sorted(exp_refresh.get("ran", [])) == ["list", "markdown", "metrics", "table", "text"],
+          exp_refresh.get("ran"))
+    exp_resp = client.get("/dashboard/export", params={"project_id": "p_export"})
+    exp_html = exp_resp.text
+    check("GET /dashboard/export answers text/html; charset=utf-8",
+          exp_resp.status_code == 200
+          and exp_resp.headers.get("content-type") == "text/html; charset=utf-8"
+          and exp_resp.headers.get("x-content-type-options") == "nosniff",
+          (exp_resp.status_code, exp_resp.headers.get("content-type")))
+    lower_html = exp_html.lower()
+    check("the export is one standalone document with inline CSS and no script or external resource",
+          exp_html.startswith("<!DOCTYPE html>") and "<style>" in lower_html
+          and "</style>" in lower_html and "<script" not in lower_html
+          and "<link" not in lower_html and "@import" not in lower_html
+          and "src=" not in lower_html, exp_html[:80])
+    positions = [exp_html.find(title) for title in ("Metrics", "Table", "List", "Text", "Markdown")]
+    check("the export renders blocks in priority order and skips blocks with no data",
+          all(pos > 0 for pos in positions) and positions == sorted(positions)
+          and "Never" not in exp_html, positions)
+    check("the export renders every kind: metrics chips, table rows, list items, escaped text and markdown",
+          "EXIT=0" in exp_html and "507 passed" in exp_html
+          and "<table>" in exp_html and "<th>Name</th>" in exp_html and "<td>cella</td>" in exp_html
+          and "first item" in exp_html and "hint one" in exp_html
+          and "a &lt; b &amp; c" in exp_html and "a < b & c" not in exp_html
+          and "<h4>Next</h4>" in exp_html and "<li>ship IMP-108</li>" in exp_html,
+          (("EXIT=0" in exp_html), ("<table>" in exp_html), ("a &lt; b &amp; c" in exp_html)))
+    exp_empty = client.get("/dashboard/export", params={"project_id": "p_plain"})
+    exp_empty_body = exp_empty.json()
+    check("GET /dashboard/export for a project with no data blocks answers empty_dashboard as JSON",
+          exp_empty.status_code == 200
+          and exp_empty.headers.get("content-type", "").startswith("application/json")
+          and exp_empty_body.get("ok") is False
+          and exp_empty_body.get("code") == "empty_dashboard", exp_empty_body)
+    exp_gone = client.get("/dashboard/export", params={"project_id": "p_export_gone"}).json()
+    check("GET /dashboard/export for a gone folder is folder_missing",
+          exp_gone.get("ok") is False and exp_gone.get("code") == "folder_missing",
+          exp_gone.get("code"))
+    exp_unknown = client.get("/dashboard/export", params={"project_id": "p_unknown"}).json()
+    check("GET /dashboard/export for an unknown project is not_a_project",
+          exp_unknown.get("ok") is False and exp_unknown.get("code") == "not_a_project",
+          exp_unknown.get("code"))
+    check("GET /dashboard/export without project_id is 400",
+          client.get("/dashboard/export").status_code == 400)
+    check("GET /dashboard/export with malformed project_id is 400",
+          client.get("/dashboard/export", params={"project_id": "../etc"}).status_code == 400)
+
     print(f"\n{len(FAILURES)} failure(s) in {time.monotonic() - started:.1f}s")
     if FAILURES:
         for name in FAILURES:

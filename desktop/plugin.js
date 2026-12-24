@@ -3004,6 +3004,7 @@ const S = {
   dashCardHead: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 },
   dashCardTitle: { fontSize: '0.8125rem', fontWeight: 600, color: 'var(--ui-text-secondary)' },
   dashCardSkill: { fontSize: '0.6875rem', color: 'var(--ui-text-tertiary)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+  dashCardLink: { fontSize: '0.6875rem', color: 'var(--ui-text-tertiary)', textDecoration: 'underline' },
   dashMetrics: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 8, minWidth: 0 },
   dashMetric: {
     display: 'flex',
@@ -11305,6 +11306,26 @@ function dashAgeText(value, now = Date.now()) {
   return `${Math.floor(diff / 86400000)}d ago`
 }
 
+// The plugin's own route for a project artifact: GET /dashboard/file refuses a path outside
+// the project folder, a directory and anything over 512 KiB, so a relative source_url is
+// opened through it. The reader only sees a source_url the backend kept: an absent file
+// was already dropped from GET /dashboard, so no dead link is drawn. An http(s) URL opens
+// as itself; anything else draws no link.
+const DASH_FILE_ROUTE = '/api/plugins/project-command-center/dashboard/file'
+
+function dashSourceHref(block, projectId) {
+  const raw = block && typeof block.source_url === 'string' ? block.source_url : ''
+  const text = raw.trim()
+
+  if (!text) return ''
+  if (/^https?:\/\//i.test(text)) return text
+  if (!projectId || /^[a-z][a-z0-9+.-]*:/i.test(text)) return ''
+  if (text.startsWith('/') || text.startsWith('\\')) return ''
+  if (text.split(/[\\/]/).includes('..')) return ''
+
+  return `${DASH_FILE_ROUTE}?project_id=${encodeURIComponent(projectId)}&path=${encodeURIComponent(text)}`
+}
+
 function DashboardBlockCard({ block, projectId = '' }) {
   const [spin, setSpin] = useState(false)
 
@@ -11320,6 +11341,7 @@ function DashboardBlockCard({ block, projectId = '' }) {
     : status === 'error'
       ? 'The block failed to build.'
       : ''
+  const sourceHref = dashSourceHref(block, projectId)
   const age = dashAgeText(block.updated_at)
   const refreshBlock = () => {
     if (spin || !projectId || !block.id) return
@@ -11358,6 +11380,15 @@ function DashboardBlockCard({ block, projectId = '' }) {
         style: S.dashCardFoot,
         children: [
           age ? jsx('span', { style: S.dashCardAge, children: age }) : null,
+          sourceHref
+            ? jsx('a', {
+                href: sourceHref,
+                target: '_blank',
+                rel: 'noreferrer',
+                style: S.dashCardLink,
+                children: 'Source'
+              })
+            : null,
           status === 'stale' ? jsx(Badge, { size: 'xs', variant: 'warn', children: 'stale' }) : null,
           jsx('span', { style: S.grow }),
           block.source === 'script'
