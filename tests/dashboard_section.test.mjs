@@ -360,3 +360,132 @@ test('source_url draws one link: https direct, relative through the plugin file 
   assert.doesNotMatch(styles, /#[0-9a-fA-F]{3,8}\b/, 'no hex colour in the dashboard styles')
   assert.doesNotMatch(styles, /rgb\(|rgba\(|hsl\(|hsla\(/, 'no raw colour function')
 })
+
+// IMP-109 (AC-109-4): the cron form in the section header. What can silently break:
+//   * the header carries the «Расписание» button, beside «Обновить», and the form
+//     reads GET /dashboard/cron keyed by the project — never a host API directly;
+//   * it offers the enabled checkbox, the four period presets with a free expression
+//     field, the agent skill checkbox, the job state line and the error text;
+//   * Сохранить, Запустить сейчас and Удалить POST the three cron routes and
+//     invalidate both the dashboard and the cron query.
+function cronStyles() {
+  const start = source.indexOf('  dashCronPop: {')
+
+  assert.ok(start >= 0, 'dashCronPop style missing from desktop/plugin.js')
+
+  const end = source.indexOf('  // The GitHub surface', start)
+
+  assert.ok(end > start, 'the cron styles have no end')
+
+  return source.slice(start, end)
+}
+
+test('the header carries a Расписание popover that reads /dashboard/cron keyed by the project', () => {
+  const section = body('DashboardSection')
+  const cron = body('DashboardCronPopover')
+
+  assert.match(section, /jsx\(DashboardCronPopover, \{ projectId \}\)/,
+    'the section header mounts the cron form')
+  assert.ok(section.indexOf('jsx(DashboardCronPopover, { projectId })') < section.indexOf("children: 'Обновить'"),
+    'the cron button sits beside the refresh button')
+  assert.match(cron, /queryKey: \[QUERY_ROOT, 'dashboard-cron', projectId\]/,
+    'one cron key, naming the project')
+  assert.match(cron,
+    /queryFn: \(\) => boardRest\(`\/dashboard\/cron\?project_id=\$\{encodeURIComponent\(projectId \|\| ''\)\}`\)/,
+    'one encoded project id, through the plugin REST door')
+  assert.match(cron, /enabled: Boolean\(projectId\)/, 'no read without a project id')
+  assert.match(cron, /staleTime: 10000/, 'the cron state stays fresh for 10 s')
+  assert.match(cron, /retry: false/, 'a refused read is not retried')
+  assert.equal((cron.match(/\/dashboard\/cron\?project_id=/g) || []).length, 1,
+    'exactly one /dashboard/cron read')
+})
+
+test('the cron form offers the enabled and skill checkboxes, the presets and a free expression', () => {
+  const cron = body('DashboardCronPopover')
+
+  assert.match(source, /const DASH_CRON_PRESETS = \[/, 'the four fallback presets exist')
+  for (const value of ['30m', '1h', '6h', '0 9 * * *']) {
+    assert.ok(source.includes(`value: '${value}'`), `${value} is one of the presets`)
+  }
+  assert.match(cron, /children: \[jsx\(Codicon, \{ name: 'clock', size: '0\.75rem' \}\), 'Расписание'\]/,
+    'the trigger is a Расписание button with a glyph')
+  assert.match(cron, /'aria-label': 'Расписание'/, 'the trigger is labelled for assistive tech')
+  assert.match(cron, /children: 'Автообновление'/, 'the enabled checkbox is labelled Автообновление')
+  assert.match(cron, /setEnabled\(Boolean\(event\.target\.checked\)\)/, 'the enabled checkbox owns its state')
+  assert.match(cron, /presets\.map\(preset => \{/, 'the presets come from the answer')
+  assert.match(cron, /answer\.presets/, 'the backend list is used when it sends one')
+  assert.match(cron, /onClick: \(\) => setSchedule\(value\)/, 'a preset fills the schedule field')
+  assert.match(cron, /'aria-pressed': on/, 'the chosen period is marked')
+  assert.match(cron, /style: on \? \{ \.\.\.S\.dashCronChip, \.\.\.S\.dashCronChipOn \} : S\.dashCronChip/,
+    'the chosen period takes the highlighted style')
+  assert.match(cron, /'aria-label': 'Своё выражение расписания'/, 'the free expression field is labelled')
+  assert.match(cron, /onChange: event => setSchedule\(event\.target\.value\)/, 'the field feeds the schedule')
+  assert.match(cron, /children: 'Skill-блоки агентом'/, 'the agent skill checkbox is labelled')
+  assert.match(cron, /setAgentBlocks\(Boolean\(event\.target\.checked\)\)/, 'the skill checkbox owns its state')
+  assert.match(cron, /typeof stored\.enabled === 'boolean'/, 'the form starts from the stored settings')
+  assert.match(cron, /answer\.defaults/, 'the defaults fill a project with no settings yet')
+})
+
+test('the cron state line names the state, next and last run, the error and the job id', () => {
+  const cron = body('DashboardCronPopover')
+
+  assert.match(cron, /const job = answer && answer\.job \? answer\.job : null/, 'the job comes from the answer')
+  assert.match(cron, /'Задача не создана'/, 'no job reads as not created')
+  assert.match(cron, /job\.enabled === false \? 'на паузе' : 'включена'/, 'the state covers paused and enabled')
+  assert.match(cron, /job\.state/, 'the backend state word is shown')
+  assert.match(cron, /job\.next_run_at/, 'the next run is read from the job')
+  assert.match(cron, /job\.last_run_at/, 'the last run is read from the job')
+  assert.match(cron, /job\.last_status/, 'the last status sits beside it')
+  assert.match(cron, /job\.last_error/, 'the last error is shown')
+  assert.match(cron, /job\.id/, 'the job id is shown')
+  assert.match(cron, /Следующий запуск:/, 'the next run has its label')
+  assert.match(cron, /Последний запуск:/, 'the last run has its label')
+  assert.match(cron, /'hermes CLI не найден'/, 'a missing CLI is called out')
+  assert.match(cron, /available\.cli === false/, 'only an explicit false blocks the form')
+})
+
+test('Сохранить, Запустить сейчас and Удалить POST the cron routes and refresh both queries', () => {
+  const cron = body('DashboardCronPopover')
+
+  assert.match(cron, /children: 'Сохранить'/, 'the save button is labelled Сохранить')
+  assert.match(cron, /children: 'Запустить сейчас'/, 'the run button is labelled Запустить сейчас')
+  assert.match(cron, /children: 'Удалить'/, 'the remove button is labelled Удалить')
+  assert.match(cron, /'\/dashboard\/cron',\n\s*\{ project_id: projectId, enabled, schedule: text, agent_blocks: agentBlocks \}/,
+    'save posts project_id, enabled, the schedule and the skill flag to /dashboard/cron')
+  assert.match(cron, /post\('\/dashboard\/cron\/run', \{ project_id: projectId \}/,
+    'run now posts the project id to /dashboard/cron/run')
+  assert.match(cron, /post\('\/dashboard\/cron\/remove', \{ project_id: projectId \}/,
+    'remove posts the project id to /dashboard/cron/remove')
+  assert.match(cron, /boardRest\(path, \{ method: 'POST', body \}\)/, 'every write is one POST through boardRest')
+  assert.equal((cron.match(/disabled: cliMissing \|\| busy \|\| !job/g) || []).length, 2,
+    'run and remove are disabled while there is no job')
+  assert.match(cron, /disabled: cliMissing \|\| busy,/g, 'save is enabled with no job yet')
+  assert.match(cron, /queryClient\.invalidateQueries\(\{ queryKey: \[QUERY_ROOT, 'dashboard', projectId\] \}\)/,
+    'a write invalidates the dashboard query')
+  assert.match(cron, /queryClient\.invalidateQueries\(\{ queryKey: \[QUERY_ROOT, 'dashboard-cron', projectId\] \}\)/,
+    'a write invalidates the cron query')
+  assert.match(cron, /role: 'alert'/, 'an error is announced as text in the form')
+  assert.match(cron, /res\.ok === false/, 'an ok:false answer is treated as a failure')
+})
+
+test('the cron form never fetches, keeps to theme tokens and adds no import', () => {
+  const cron = body('DashboardCronPopover')
+  const styles = cronStyles()
+  const specifiers = [...source.matchAll(/from '([^']+)'/g)].map(match => match[1])
+  const allowed = new Set(['@hermes/plugin-sdk', 'react', 'react/jsx-runtime'])
+
+  assert.doesNotMatch(cron, /(?:^|[^.\w])fetch\(/, 'the form never fetches for itself')
+  assert.doesNotMatch(cron, /\/api\//, 'no direct gateway API path')
+  assert.doesNotMatch(cron, /#[0-9a-fA-F]{3,8}\b/, 'no hex colour in the form')
+  assert.doesNotMatch(cron, /rgb\(|rgba\(|hsl\(|hsla\(/, 'no raw colour function in the form')
+  assert.doesNotMatch(styles, /#[0-9a-fA-F]{3,8}\b/, 'no hex colour in the cron styles')
+  assert.doesNotMatch(styles, /rgb\(|rgba\(|hsl\(|hsla\(/, 'no raw colour function in the cron styles')
+  assert.match(styles, /dashCronPop: \{[^}]*flexDirection: 'column'/, 'the form lays out as a column')
+  assert.match(styles, /dashCronChipOn: \{[\s\S]*?var\(--ui-accent\)/, 'the chosen period uses the accent token')
+  assert.match(styles, /dashCronError: \{[^}]*var\(--dt-destructive\)/, 'the error uses the destructive token')
+  assert.match(styles, /dashCronWarn: \{[^}]*var\(--ui-orange\)/, 'the CLI warning uses the orange token')
+  for (const specifier of specifiers) assert.ok(allowed.has(specifier), `${specifier} is not allowed`)
+  assert.match(source, /^\s*Popover,$/m, 'Popover is already imported from the SDK')
+  assert.match(source, /^\s*PopoverTrigger,$/m, 'PopoverTrigger is already imported from the SDK')
+  assert.match(source, /^\s*PopoverContent,$/m, 'PopoverContent is already imported from the SDK')
+})

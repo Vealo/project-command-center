@@ -3069,6 +3069,55 @@ const S = {
   dashMarkdown: { fontSize: '0.75rem', lineHeight: 1.5, color: 'var(--ui-text-secondary)', minWidth: 0 },
   dashCardFoot: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' },
   dashCardAge: { fontSize: '0.6875rem', color: 'var(--ui-text-quaternary)' },
+  // The cron form in the section header: the lanes popover's shape over the same
+  // tokens. The active period is the one accent in the form; every other mark is type.
+  dashCronPop: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 280, maxWidth: 340 },
+  dashCronLabel: { fontSize: '0.6875rem', color: 'var(--ui-text-quaternary)' },
+  dashCronRow: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 },
+  dashCronChip: {
+    padding: '3px 8px',
+    borderRadius: 999,
+    border: '1px solid color-mix(in srgb, var(--ui-stroke-secondary) 70%, transparent)',
+    background: 'transparent',
+    color: 'var(--ui-text-secondary)',
+    fontSize: '0.6875rem',
+    lineHeight: 1.4,
+    cursor: 'pointer'
+  },
+  dashCronChipOn: {
+    border: '1px solid color-mix(in srgb, var(--ui-accent) 60%, transparent)',
+    background: 'color-mix(in srgb, var(--ui-accent) 14%, transparent)',
+    color: 'var(--ui-text-primary)'
+  },
+  dashCronInput: {
+    flex: '1 1 0',
+    minWidth: 0,
+    height: 26,
+    padding: '0 7px',
+    borderRadius: 6,
+    border: '1px solid color-mix(in srgb, var(--ui-stroke-secondary) 70%, transparent)',
+    background: 'transparent',
+    color: 'var(--ui-text-primary)',
+    fontSize: '0.75rem'
+  },
+  dashCronStatus: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+    minWidth: 0,
+    padding: '6px 8px',
+    borderRadius: 6,
+    background: 'color-mix(in srgb, var(--ui-bg-quaternary) 55%, transparent)'
+  },
+  dashCronLine: {
+    fontSize: '0.6875rem',
+    lineHeight: 1.45,
+    color: 'var(--ui-text-tertiary)',
+    minWidth: 0,
+    wordBreak: 'break-word'
+  },
+  dashCronWarn: { fontSize: '0.6875rem', lineHeight: 1.4, color: 'var(--ui-orange)' },
+  dashCronError: { fontSize: '0.6875rem', lineHeight: 1.4, color: 'var(--dt-destructive)' },
   // The GitHub surface: one accent at most per row, separators between rows and
   // nothing else. Everything here is small type over tabular numerals.
   ghHead: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 },
@@ -11407,6 +11456,257 @@ function DashboardBlockCard({ block, projectId = '' }) {
   })
 }
 
+// The cron form's presets, before the backend's own list arrives: the four periods
+// docs/dashboard-cron.md names (AC-109-4). An answer with presets replaces these.
+const DASH_CRON_PRESETS = [
+  { label: 'каждые 30 минут', value: '30m' },
+  { label: 'каждый час', value: '1h' },
+  { label: 'каждые 6 часов', value: '6h' },
+  { label: 'раз в сутки в 09:00', value: '0 9 * * *' }
+]
+
+// A job timestamp as the app's own date format, or the raw stamp when it is not
+// a date this build understands — never an empty cell where a time was given.
+function dashCronWhen(value) {
+  const ms = stampMs(value)
+
+  return ms ? fmtDateTime.format(new Date(ms)) : String(value == null ? '' : value)
+}
+
+// The project's Hermes cron job (docs/dashboard-cron.md): one form in the section
+// header that creates, edits, pauses, runs and removes pcc-dashboard-<project_id>.
+// Every write goes through the plugin's POST /dashboard/cron* routes; the form never
+// touches the CLI or a file itself. A write answers the same shape as GET, so both
+// the dashboard and this query are invalidated and the state line follows.
+function DashboardCronPopover({ projectId = '' }) {
+  const cronQuery = useQuery({
+    enabled: Boolean(projectId),
+    queryKey: [QUERY_ROOT, 'dashboard-cron', projectId],
+    queryFn: () => boardRest(`/dashboard/cron?project_id=${encodeURIComponent(projectId || '')}`),
+    staleTime: 10000,
+    retry: false
+  })
+  const [enabled, setEnabled] = useState(false)
+  const [schedule, setSchedule] = useState('')
+  const [agentBlocks, setAgentBlocks] = useState(true)
+  const [error, setError] = useState('')
+  const [pending, setPending] = useState('')
+  const answer = cronQuery.data && cronQuery.data.ok !== false ? cronQuery.data : null
+  const job = answer && answer.job ? answer.job : null
+  const available = (answer && answer.available) || {}
+  const cliMissing = available.cli === false
+  const presets = useMemo(() => {
+    const list = answer && Array.isArray(answer.presets) ? answer.presets : []
+    const usable = list.filter(item => item && typeof item === 'object' && item.value)
+
+    return usable.length ? usable : DASH_CRON_PRESETS
+  }, [answer])
+  // The stored settings as one signature: the form is seeded on every change of them
+  // and not on every poll of the job, so a poll never overwrites an unsaved edit.
+  const origin =
+    answer && answer.settings
+      ? `${answer.settings.enabled ? 1 : 0}|${answer.settings.schedule || ''}|${answer.settings.agent_blocks === false ? 0 : 1}`
+      : ''
+
+  useEffect(() => {
+    if (!origin) return
+    const stored = (answer && answer.settings) || {}
+    const fallback = (answer && answer.defaults) || {}
+
+    setEnabled(typeof stored.enabled === 'boolean' ? stored.enabled : Boolean(fallback.enabled))
+    setSchedule(String(stored.schedule || fallback.schedule || '1h'))
+    setAgentBlocks(typeof stored.agent_blocks === 'boolean' ? stored.agent_blocks : fallback.agent_blocks !== false)
+  }, [origin])
+
+  const invalidate = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, 'dashboard', projectId] }),
+      queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, 'dashboard-cron', projectId] })
+    ])
+
+  const post = (path, body, fallbackError) => {
+    if (pending) return Promise.resolve()
+    setPending(path)
+    setError('')
+
+    return boardRest(path, { method: 'POST', body })
+      .then(res => {
+        if (!res || res.ok === false) throw new Error((res && res.error) || fallbackError)
+
+        return invalidate()
+      })
+      .catch(err => setError(String((err && err.message) || err || fallbackError)))
+      .finally(() => setPending(''))
+  }
+
+  const save = () => {
+    const text = schedule.trim()
+
+    if (pending || cliMissing) return
+    if (!text) {
+      setError('Укажите расписание: 30m, 1h, every 2h или 0 9 * * *.')
+
+      return
+    }
+    post(
+      '/dashboard/cron',
+      { project_id: projectId, enabled, schedule: text, agent_blocks: agentBlocks },
+      'Не удалось сохранить расписание.'
+    )
+  }
+
+  const runNow = () => {
+    if (pending || cliMissing || !job) return
+    post('/dashboard/cron/run', { project_id: projectId }, 'Не удалось запустить задачу.')
+  }
+
+  const removeJob = () => {
+    if (pending || cliMissing || !job) return
+    post('/dashboard/cron/remove', { project_id: projectId }, 'Не удалось удалить задачу.')
+  }
+
+  const stateText = job
+    ? `${job.enabled === false ? 'на паузе' : 'включена'}${job.state ? ` · ${String(job.state)}` : ''}`
+    : 'Задача не создана'
+  const nextText = job && job.next_run_at ? dashCronWhen(job.next_run_at) : ''
+  const lastText = job && job.last_run_at ? dashCronWhen(job.last_run_at) : ''
+  const lastStatus = job && job.last_status ? String(job.last_status) : ''
+  const lastError = job && job.last_error ? String(job.last_error) : ''
+  const busy = Boolean(pending)
+
+  return jsxs(Popover, {
+    children: [
+      jsx(PopoverTrigger, {
+        asChild: true,
+        children: jsxs(Button, {
+          'aria-label': 'Расписание',
+          size: 'xs',
+          variant: 'ghost',
+          children: [jsx(Codicon, { name: 'clock', size: '0.75rem' }), 'Расписание']
+        })
+      }),
+      jsx(PopoverContent, {
+        align: 'end',
+        children: jsxs('div', {
+          style: S.dashCronPop,
+          children: [
+            jsx('div', { style: S.kmenuHead, children: 'Автообновление дашборда' }),
+            jsx('label', {
+              style: S.laneCheck,
+              children: [
+                jsx('input', {
+                  checked: enabled,
+                  disabled: cliMissing || busy,
+                  onChange: event => setEnabled(Boolean(event.target.checked)),
+                  style: S.laneCheckBox,
+                  type: 'checkbox'
+                }),
+                jsx('span', { style: S.ellipsis, children: 'Автообновление' })
+              ]
+            }),
+            jsx('div', { style: S.dashCronLabel, children: 'Период' }),
+            jsx('div', {
+              style: S.dashCronRow,
+              children: presets.map(preset => {
+                const value = String(preset.value)
+                const on = value === schedule.trim()
+
+                return jsx(
+                  'button',
+                  {
+                    'aria-pressed': on,
+                    disabled: cliMissing || busy,
+                    onClick: () => setSchedule(value),
+                    style: on ? { ...S.dashCronChip, ...S.dashCronChipOn } : S.dashCronChip,
+                    type: 'button',
+                    children: String(preset.label || value)
+                  },
+                  value
+                )
+              })
+            }),
+            jsx('input', {
+              'aria-label': 'Своё выражение расписания',
+              disabled: cliMissing || busy,
+              onChange: event => setSchedule(event.target.value),
+              placeholder: '30m, 1h, every 2h или 0 9 * * *',
+              style: S.dashCronInput,
+              value: schedule
+            }),
+            jsx('label', {
+              style: S.laneCheck,
+              children: [
+                jsx('input', {
+                  checked: agentBlocks,
+                  disabled: cliMissing || busy,
+                  onChange: event => setAgentBlocks(Boolean(event.target.checked)),
+                  style: S.laneCheckBox,
+                  type: 'checkbox'
+                }),
+                jsx('span', { style: S.ellipsis, children: 'Skill-блоки агентом' })
+              ]
+            }),
+            cliMissing ? jsx('div', { style: S.dashCronWarn, children: 'hermes CLI не найден' }) : null,
+            jsxs('div', {
+              style: S.dashCronStatus,
+              children: [
+                jsx('div', { style: S.dashCronLine, children: `Состояние: ${stateText}` }),
+                job && job.schedule_display
+                  ? jsx('div', { style: S.dashCronLine, children: `Расписание: ${String(job.schedule_display)}` })
+                  : null,
+                nextText
+                  ? jsx('div', { style: S.dashCronLine, children: `Следующий запуск: ${nextText}` })
+                  : null,
+                lastText
+                  ? jsx('div', {
+                      style: S.dashCronLine,
+                      children: `Последний запуск: ${lastText}${lastStatus ? ` · ${lastStatus}` : ''}`
+                    })
+                  : null,
+                lastError ? jsx('div', { style: S.dashCronError, children: lastError }) : null,
+                job && job.id
+                  ? jsx('div', { style: S.dashCronLine, children: `Задача: ${String(job.id)}` })
+                  : null
+              ]
+            }),
+            jsxs('div', {
+              style: S.dashCronFoot,
+              children: [
+                jsx(Button, {
+                  'aria-label': 'Сохранить расписание',
+                  disabled: cliMissing || busy,
+                  onClick: save,
+                  size: 'xs',
+                  variant: 'outline',
+                  children: 'Сохранить'
+                }),
+                jsx(Button, {
+                  'aria-label': 'Запустить сейчас',
+                  disabled: cliMissing || busy || !job,
+                  onClick: runNow,
+                  size: 'xs',
+                  variant: 'ghost',
+                  children: 'Запустить сейчас'
+                }),
+                jsx(Button, {
+                  'aria-label': 'Удалить задачу',
+                  disabled: cliMissing || busy || !job,
+                  onClick: removeJob,
+                  size: 'xs',
+                  variant: 'ghost',
+                  children: 'Удалить'
+                })
+              ]
+            }),
+            busy ? jsx('div', { style: S.dashCronLabel, children: 'Применяю…' }) : null,
+            error ? jsx('div', { role: 'alert', style: S.dashCronError, children: error }) : null
+          ]
+        })
+      })
+    ]
+  })
+}
+
 function DashboardSection({ projectId, folder = '' }) {
   const [spin, setSpin] = useState(false)
   const dashboardQuery = useQuery({
@@ -11447,6 +11747,7 @@ function DashboardSection({ projectId, folder = '' }) {
           jsx('span', { style: S.stripTitle, children: 'Dashboard' }),
           spin ? jsx(Codicon, { name: 'loading', size: '0.75rem', spinning: true }) : null,
           jsx('span', { style: S.grow }),
+          jsx(DashboardCronPopover, { projectId }),
           jsx(Button, {
             'aria-label': 'Refresh dashboard',
             disabled: spin,
