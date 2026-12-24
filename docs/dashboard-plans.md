@@ -1,67 +1,49 @@
-# Project dashboards — IMP-планы по срезам
+# Project dashboards — индекс IMP-планов (один план = одна фича)
 
-Спека: `docs/dashboard-spec.md`; роадмап: `docs/dashboard-roadmap.md`; бриф:
-`docs/dashboard-decisions.md`. Все срезы — в ветке `feat/session-actions-and-providers`,
-отдельный коммит на срез, гейты после каждого: `node --check desktop/plugin.js`,
-`node --test tests/*.test.mjs` (предсуществующий `graph_layout` остаётся единственным красным),
-python-сьюты, `hermes plugins validate .`.
+Спека: [`dashboard-spec.md`](dashboard-spec.md) · роадмап: [`dashboard-roadmap.md`](dashboard-roadmap.md) ·
+протокол брифа: [`dashboard-decisions.md`](dashboard-decisions.md)
 
-## D1 — builtin-блоки без манифеста (MVP)
+Каждая фича — отдельный IMP-план в `docs/plans/`. Срезы идут по зависимостям; каждый IMP
+заканчивается зелёными гейтами (`node --check desktop/plugin.js`, `node --test tests/*.test.mjs`,
+python-сьюты, `hermes plugins validate .`) и отдельным коммитом в
+`feat/session-actions-and-providers`.
 
-**Цель.** Секция Dashboard на странице проекта, которая уже сейчас что-то показывает: git-блок
-из существующего `/repo` и gates-блок из `.hermes/gates.json`, когда он есть.
+| IMP | Фича | Срез | Зависит от | Статус |
+|---|---|---|---|---|
+| [imp-2026-101](plans/imp-2026-101-dashboard-builtin-blocks.md) | Секция Dashboard + builtin-блоки `git` и `gates`, кеш, `GET /dashboard`, `POST /dashboard/refresh`, рендер `metrics` | D1 | — | ready |
+| [imp-2026-102](plans/imp-2026-102-dashboard-manifest.md) | Манифест `.hermes/dashboard.toml`: чтение, валидация, `warnings`, `bad_manifest`, слияние блоков по `priority`/конфликту `id`, `/dashboard/manifest` | D2 | 101 | ready |
+| [imp-2026-103](plans/imp-2026-103-dashboard-script-blocks.md) | Запуск script-блоков (argv без shell, таймаут, путь внутри проекта) и разбор JSON-конверта; `refresh` по `block_id`; аудит запусков | D2 | 101, 102 | ready |
+| [imp-2026-104](plans/imp-2026-104-dashboard-block-renderers.md) | Рендеры `table` / `list` / `text` / `markdown` в карточке блока | D2 | 101, 103 | ready |
+| [imp-2026-105](plans/imp-2026-105-dashboard-freshness.md) | Свежесть: `ttl`, `input_hash` (HEAD/mtime манифеста/скрипта), `stale` на чтении, `GET /dashboard/due`, бейджи в UI | D2 | 101, 103, 104 | ready |
+| [imp-2026-106](plans/imp-2026-106-dashboard-skill-blocks.md) | Skill-блоки: `POST /dashboard/block`, скилл `project-dashboard`, cron-обвязка (документ) | D3 | 102, 103, 105 | ready |
+| [imp-2026-107](plans/imp-2026-107-dashboard-authoring-skill.md) | Скилл авторства `project-dashboard-init` (пишет манифест по проекту), прогон на Plantixa | D4 | 102, 103, 104, 106 | ready |
+| [imp-2026-108](plans/imp-2026-108-dashboard-history-export.md) | История значений блока, ссылки `source_url`, экспорт дашборда в HTML | D5 | 103, 104, 105 | ready |
 
-**Файлы.**
-- новый `dashboard.py` (stdlib, рядом с `board_store.py`, грузится `_dashboard()` по образцу
-  `_providers()` в `plugin_api.py`): `cache_path(project_id)`, `load_cache`, `save_cache`
-  (атомарно temp + `os.replace`), `gates_from_file(folder)`, `input_hash(folder)`,
-  `builtin_blocks(folder)`, `read_dashboard(project_id, project_paths)`.
-- `dashboard/plugin_api.py`: `GET /dashboard?project_id=…`, `POST /dashboard/refresh {project_id}`
-  (в D1 пересчитывает только builtin-блоки), `_dashboard()` loader.
-- `desktop/plugin.js`: `ProjectDetailPage` — новая секция `Dashboard` между Folders и GitHub;
-  компонент `DashboardSection` + `DashboardBlockCard` + рендер `metrics`; стили `S.dash*` через
-  `var(--ui-*)`; запрос `GET /dashboard?project_id=…` (`[QUERY_ROOT,'dashboard',projectId]`).
-- `tests/test_dashboard.py` (новый, зарегистрировать в `Makefile: PY_SUITES`): кеш, gates-файл,
-  builtin-блоки, роуты через `TestClient`, отсутствие данных → блок не в списке.
-- `tests/dashboard_section.test.mjs` (новый, в `test-js`): source-level — секция между Folders и
-  GitHub, читает `/dashboard?project_id=`, нет fetch к чужим API, нет hex-цветов.
-- `docs/backend.md`: описать два роута.
+## Порядок реализации
 
-**Контракт.** `GET /dashboard` → `{ok, project_id, path, manifest:{exists:false}, blocks:[{id,
-title, kind, source, priority, status, result, updated_at, error}], fetched_at}`.
-`blocks` — только блоки со статусом `ok`/`error`/`stale`; `missing` не отдаётся в списке (но
-`block_ids` с `missing` допускается опустить). `POST /dashboard/refresh` возвращает `{ok, blocks}`.
+1. **101** → 2. **102** → 3. **103** → 4. **104** → 5. **105** → 6. **106** → 7. **107** → 8. **108**.
 
-**Запреты.** Манифест не читается (D2). Скрипты не запускаются. В state.db не пишем. Папка
-проекта — из `projects.db`/`board.db` read-only; если папки нет — `folder_missing`.
+101–103 — бэкенд-цепочка (одна файловая область `dashboard.py` / `plugin_api.py`, поэтому
+последовательно), 104 — UI-рендеры (можно параллельно с 105 после 103), 105 — свежесть
+(бэкенд + мелкий UI), 106 — skill-блоки и скилл, 107 — скилл авторства, 108 — зрелость.
 
-**AC.** AC-1 спеки; AC-6; тесты зелёные; `validate` зелёный.
+## Исходная разбивка по срезам (для трассировки)
 
-## D2 — манифест `.hermes/dashboard.toml` и скрипт-блоки
+| Срез | IMP-планы |
+|---|---|
+| D1 — builtin, без манифеста | 101 |
+| D2 — манифест и скрипты | 102, 103, 104, 105 |
+| D3 — агентские блоки и cron | 106 |
+| D4 — авторство | 107 |
+| D5 — зрелость | 108 |
 
-**Цель.** Блоки из манифеста: script-блоки с JSON-конвертом, рендер всех `kind`, приоритеты,
-конфликт `id`, TTL/stale/`input_hash`, таймаут, `bad_path`, `bad_manifest`, аудит-лог.
+## Общие правила для всех IMP
 
-**Файлы.** `dashboard.py`: `read_manifest(folder)` (tomllib; валидация полей, `warnings[]`),
-`resolve_command(folder, argv)` (argv-массив, `inside()` из `handoff.py` или свой аналог,
-никакого shell), `run_block(block, folder, timeout)` (subprocess, stdout-лимит 256 KiB, разбор
-конверта §3, ошибки в `error`), `merge_blocks(manifest_blocks, builtin_blocks)` (конфликт `id` по
-`priority`, равенство → `script` > `builtin` > `skill`). `plugin_api.py`: `GET /dashboard/manifest`,
-`POST /dashboard/refresh` с `block_id`, `stale` по `ttl`/`input_hash`. `desktop/plugin.js`: рендеры
-`table`/`list`/`text`/`markdown`, бейджи `stale`/источник, кнопка «Обновить» на блок, ошибка.
-Тесты: расширить `test_dashboard.py` (манифест, конфликт, таймаут, пути, конверт), JS-сьют.
-
-**AC.** AC-2, AC-3, AC-6.
-
-## D3 — агентские блоки и cron
-
-**Цель.** Блоки `source="skill"`: приём payload, `due`, скилл и cron-задача.
-
-**Файлы.** `plugin_api.py`: `POST /dashboard/block` (`not_a_skill_block`, `bad_payload`), `GET
-/dashboard/due`. `dashboard.py`: приём payload в кеш (`source:"skill"`, `status:"ok"`). Новый скилл
-`~/.hermes/skills/project-dashboard/SKILL.md` (или в репо плагина `skills/`): что агент читает
-(скилл проекта, `docs/plans/BACKLOG.md`, `artifacts/*/OVERVIEW-*.html`, `git log`), структура
-payload, как запускается cron. В `docs/backend.md` — роуты. Тесты: `POST` для skill-блока,
-отказ для script-блока, `due` после TTL/смены HEAD.
-
-**AC.** AC-4, AC-5.
+- Плагин остаётся stdlib-only (Python) и без JSX / без новых импортов SDK (JS); цвета — только
+  `var(--ui-*)` / `var(--dt-*)`; никаких `fetch(` к чужим API.
+- В state.db не пишем; пути — только внутри папок проекта (`inside()` из `handoff.py`).
+- Каждый IMP добавляет свои тесты и **регистрирует** их в `Makefile` (`PY_SUITES` / `test-js`).
+- Каждый IMP обновляет `docs/backend.md` (новые роуты) и, при необходимости,
+  `docs/dashboard-roadmap.md`.
+- Предсуществующие красные гейты (не чинить, не выдавать за свои): `graph_layout` —
+  `real window: hermes-agent octopus readable crop` (node), `test_hooks` (3), `test_git_routes` (2).
