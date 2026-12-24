@@ -3003,6 +3003,7 @@ const S = {
   },
   dashCardHead: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 },
   dashCardTitle: { fontSize: '0.8125rem', fontWeight: 600, color: 'var(--ui-text-secondary)' },
+  dashCardSkill: { fontSize: '0.6875rem', color: 'var(--ui-text-tertiary)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   dashMetrics: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 8, minWidth: 0 },
   dashMetric: {
     display: 'flex',
@@ -11340,7 +11341,10 @@ function DashboardBlockCard({ block, projectId = '' }) {
         style: S.dashCardHead,
         children: [
           jsx('span', { style: S.dashCardTitle, children: String(block.title || block.id || 'Block') }),
-          jsx(Badge, { size: 'xs', variant: 'muted', children: String(block.source || 'builtin') })
+          jsx(Badge, { size: 'xs', variant: 'muted', children: String(block.source || 'builtin') }),
+          block.source === 'skill' && block.skill
+            ? jsx('span', { style: S.dashCardSkill, children: String(block.skill) })
+            : null
         ]
       }),
       data

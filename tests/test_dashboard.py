@@ -1109,6 +1109,190 @@ def main() -> int:
     check("GET /dashboard/due with a relative project_id is 400",
           client.get("/dashboard/due", params={"project_id": "../etc"}).status_code == 400)
 
+    # --- IMP-106: skill blocks and POST /dashboard/block --------------------
+    section("IMP-106: skill blocks, POST /dashboard/block, missing without payload")
+    skproj = SCRATCH / "skillproj"
+    (skproj / "scripts").mkdir(parents=True)
+    (skproj / ".hermes").mkdir(parents=True)
+    skill_script = skproj / "scripts" / "tick.sh"
+    skill_script.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' '{\"v\":1,\"kind\":\"text\",\"data\":{\"text\":\"tick\"}}'\n",
+        encoding="utf-8")
+    skill_script.chmod(0o755)
+    (skproj / ".hermes" / "dashboard.toml").write_text(
+        'version = 1\n\n'
+        '[[blocks]]\n'
+        'id = "next"\n'
+        'title = "What next"\n'
+        'kind = "markdown"\n'
+        'source = "skill"\n'
+        'skill = "project-dashboard"\n'
+        'priority = 40\n\n'
+        '[[blocks]]\n'
+        'id = "tick"\n'
+        'title = "Tick"\n'
+        'kind = "text"\n'
+        'source = "script"\n'
+        'command = ["scripts/tick.sh"]\n'
+        'priority = 45\n\n'
+        '[[blocks]]\n'
+        'id = "plain"\n'
+        'title = "Plain"\n'
+        'source = "builtin"\n'
+        'priority = 60\n',
+        encoding="utf-8")
+    store.set_projects([
+        {"id": "p_skill", "label": "Skill", "paths": [str(skproj)]},
+        {"id": "p_skill_gone", "label": "Gone", "paths": [str(SCRATCH / "gone")]},
+        {"id": "p_skill_none", "label": "None", "paths": []},
+        {"id": "p_skill_bad", "label": "BadManifest", "paths": [str(mbadproj)]},
+    ])
+    skill_tree_before = tree(skproj)
+
+    skill_dash = client.get("/dashboard", params={"project_id": "p_skill"})
+    skill_body = skill_dash.json()
+    skill_blocks = {block["id"]: block for block in skill_body.get("blocks", [])}
+    check("a skill block without a payload is status missing with no result",
+          skill_dash.status_code == 200 and skill_body.get("ok") is True
+          and skill_blocks.get("next", {}).get("status") == "missing"
+          and skill_blocks.get("next", {}).get("source") == "skill"
+          and skill_blocks.get("next", {}).get("kind") == "markdown"
+          and skill_blocks.get("next", {}).get("skill") == "project-dashboard"
+          and "result" not in skill_blocks.get("next", {}),
+          skill_blocks.get("next"))
+    check("blocks stay ordered by priority", list(skill_blocks) == ["next", "tick", "plain"],
+          list(skill_blocks))
+    skill_due = client.get("/dashboard/due", params={"project_id": "p_skill"}).json()
+    check("GET /dashboard/due lists only script blocks, never the skill block",
+          skill_due.get("ok") is True
+          and skill_due.get("due") == [{"id": "tick", "reason": "never"}], skill_due)
+
+    skill_payload = {
+        "v": 1, "title": "What next", "kind": "markdown",
+        "data": {"markdown": "## Next\n- ship IMP-106"},
+        "updated_at": "2026-12-24T15:00:00+03:00",
+        "source_url": "artifacts/next.html",
+    }
+    pushed = client.post("/dashboard/block", json={
+        "project_id": "p_skill", "block_id": "next", "payload": skill_payload})
+    pushed_body = pushed.json()
+    print(f"  dashboard block: {json.dumps(pushed_body, ensure_ascii=False)}")
+    check("POST /dashboard/block accepts a valid envelope for a skill block",
+          pushed.status_code == 200 and pushed_body.get("ok") is True
+          and pushed_body.get("block_id") == "next"
+          and isinstance(pushed_body.get("updated_at"), str)
+          and set(pushed_body) == {"ok", "block_id", "updated_at"}, pushed_body)
+
+    after_push = client.get("/dashboard", params={"project_id": "p_skill"}).json()
+    pushed_blocks = {block["id"]: block for block in after_push.get("blocks", [])}
+    pushed_next = pushed_blocks.get("next", {})
+    check("the pushed skill block appears in GET /dashboard with status ok",
+          pushed_next.get("status") == "ok"
+          and pushed_next.get("updated_at") == pushed_body.get("updated_at")
+          and pushed_next.get("result", {}).get("kind") == "markdown"
+          and pushed_next.get("result", {}).get("data", {}).get("markdown")
+          == "## Next\n- ship IMP-106"
+          and pushed_next.get("result", {}).get("source_url") == "artifacts/next.html",
+          pushed_next)
+    check("the script and builtin blocks stay missing after the skill push",
+          pushed_blocks.get("tick", {}).get("status") == "missing"
+          and pushed_blocks.get("plain", {}).get("status") == "missing",
+          {key: value.get("status") for key, value in pushed_blocks.items()})
+    check("pushing a skill block writes nothing into the project folder",
+          tree(skproj) == skill_tree_before)
+    skill_cache = dashboard.load_cache("p_skill") or {}
+    cached_next = skill_cache.get("blocks", {}).get("next", {})
+    check("the cache stores the skill block with source_url and input_hash",
+          cached_next.get("status") == "ok"
+          and cached_next.get("source_url") == "artifacts/next.html"
+          and cached_next.get("result", {}).get("data", {}).get("markdown")
+          == "## Next\n- ship IMP-106"
+          and isinstance(cached_next.get("input_hash"), str)
+          and len(cached_next.get("input_hash")) == 40, cached_next)
+
+    next_manifest = skproj / ".hermes" / "dashboard.toml"
+    stat_now = next_manifest.stat()
+    os.utime(next_manifest, ns=(stat_now.st_atime_ns, stat_now.st_mtime_ns + 2_000_000_000))
+    stale_skill = client.get("/dashboard", params={"project_id": "p_skill"}).json()
+    stale_next = {block["id"]: block for block in stale_skill.get("blocks", [])}.get("next", {})
+    check("a moved manifest mtime marks the skill block stale and keeps its result",
+          stale_next.get("status") == "stale"
+          and stale_next.get("result", {}).get("data", {}).get("markdown")
+          == "## Next\n- ship IMP-106", stale_next.get("status"))
+    stale_due = client.get("/dashboard/due", params={"project_id": "p_skill"}).json()
+    check("a stale skill block is still not in GET /dashboard/due",
+          stale_due.get("due") == [{"id": "tick", "reason": "never"}], stale_due)
+    repushed = client.post("/dashboard/block", json={
+        "project_id": "p_skill", "block_id": "next",
+        "payload": {**skill_payload, "data": {"markdown": "## Next\n- repushed"}}}).json()
+    check("a second push replaces the skill result", repushed.get("ok") is True)
+    fresh_skill = client.get("/dashboard", params={"project_id": "p_skill"}).json()
+    fresh_next = {block["id"]: block for block in fresh_skill.get("blocks", [])}.get("next", {})
+    check("the re-pushed skill block reads ok with the new content",
+          fresh_next.get("status") == "ok"
+          and fresh_next.get("result", {}).get("data", {}).get("markdown")
+          == "## Next\n- repushed", fresh_next.get("status"))
+
+    for name, block_id, expected in (
+        ("a declared builtin block is not_a_skill_block", "plain", "not_a_skill_block"),
+        ("a declared script block is not_a_skill_block", "tick", "not_a_skill_block"),
+        ("an undeclared block is unknown_block", "ghost", "unknown_block"),
+        ("a malformed block id is unknown_block", "../next", "unknown_block"),
+        ("a missing block id is unknown_block", None, "unknown_block"),
+    ):
+        body = {"project_id": "p_skill", "payload": skill_payload}
+        if block_id is not None:
+            body["block_id"] = block_id
+        response = client.post("/dashboard/block", json=body)
+        check(name, response.status_code == 200 and response.json().get("ok") is False
+              and response.json().get("code") == expected, response.json().get("code"))
+
+    for name, payload in (
+        ("missing payload", None),
+        ("payload is a string", "{\"v\":1}"),
+        ("payload v is not 1", {**skill_payload, "v": 2}),
+        ("payload without data", {"v": 1, "kind": "markdown"}),
+        ("payload over the markdown cap", {
+            "v": 1, "kind": "markdown", "data": {"markdown": "x" * (32 * 1024 + 1)}}),
+    ):
+        response = client.post("/dashboard/block", json={
+            "project_id": "p_skill", "block_id": "next", "payload": payload})
+        check(f"POST /dashboard/block refuses {name} as bad_payload",
+              response.status_code == 200 and response.json().get("ok") is False
+              and response.json().get("code") == "bad_payload",
+              response.json().get("code"))
+    unchanged = client.get("/dashboard", params={"project_id": "p_skill"}).json()
+    unchanged_next = {block["id"]: block for block in unchanged.get("blocks", [])}.get("next", {})
+    check("a refused payload leaves the previous skill result in place",
+          unchanged_next.get("status") == "ok"
+          and unchanged_next.get("result", {}).get("data", {}).get("markdown")
+          == "## Next\n- repushed", unchanged_next.get("status"))
+
+    for bad in ("", "relative/path", "../etc", "a/b"):
+        response = client.post("/dashboard/block", json={
+            "project_id": bad, "block_id": "next", "payload": skill_payload})
+        check(f"POST /dashboard/block project_id={bad!r} is 400",
+              response.status_code == 400, response.status_code)
+    check("POST /dashboard/block without project_id is 400",
+          client.post("/dashboard/block", json={"block_id": "next"}).status_code == 400)
+    gone_push = client.post("/dashboard/block", json={
+        "project_id": "p_skill_gone", "block_id": "next", "payload": skill_payload}).json()
+    check("POST /dashboard/block for a gone folder is folder_missing with HTTP 200",
+          gone_push.get("ok") is False and gone_push.get("code") == "folder_missing",
+          gone_push.get("code"))
+    none_push = client.post("/dashboard/block", json={
+        "project_id": "p_skill_none", "block_id": "next", "payload": skill_payload}).json()
+    check("POST /dashboard/block for a project with no folder is not_a_project",
+          none_push.get("ok") is False and none_push.get("code") == "not_a_project",
+          none_push.get("code"))
+    bad_manifest_push = client.post("/dashboard/block", json={
+        "project_id": "p_skill_bad", "block_id": "next", "payload": skill_payload}).json()
+    check("POST /dashboard/block on a broken manifest is bad_manifest",
+          bad_manifest_push.get("ok") is False
+          and bad_manifest_push.get("code") == "bad_manifest",
+          bad_manifest_push.get("code"))
+
     print(f"\n{len(FAILURES)} failure(s) in {time.monotonic() - started:.1f}s")
     if FAILURES:
         for name in FAILURES:

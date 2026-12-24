@@ -1,6 +1,6 @@
 name: project-command-center
-version: 0.5.0
-description: "Project command center for Hermes Desktop. Every project's sessions and totals on one board, plus a detail page per project with a stats strip, sessions grouped by lane, live turn state, local git status, and GitHub issues and PRs with the issue links GitHub itself knows about. The board's statuses, session-to-project links and project ids live in a local SQLite store that both halves share, and four agent tools read the board, move a project's lane, attach the issue or PR a session is working on, and write a handoff note the next chat in that project picks up once."
+version: 0.6.0
+description: "Project command center for Hermes Desktop. Every project's sessions and totals on one board, plus a detail page per project with a stats strip, sessions grouped by lane, live turn state, local git status, and GitHub issues and PRs with the issue links GitHub itself knows about. The board's statuses, session-to-project links and project ids live in a local SQLite store that both halves share, and four agent tools read the board, move a project's lane, attach the issue or PR a session is working on, and write a handoff note the next chat in that project picks up once. Each project page also shows a dashboard declared in its .hermes/dashboard.toml: deterministic script blocks, builtin git and gates blocks, and agent-filled skill blocks updated through the push route by the bundled project-dashboard skill."
 author: NyllRE
 license: MIT
 requires_hermes: ">=0.23.0"

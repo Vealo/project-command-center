@@ -3760,6 +3760,40 @@ async def dashboard_refresh(payload: dict[str, Any] = Body(default={})) -> dict[
     return result
 
 
+@router.post("/dashboard/block")
+async def dashboard_block(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Accept an agent's §3 envelope for one declared ``source="skill"`` block.
+
+    Body ``{project_id, block_id, payload}``; ``payload`` is the JSON envelope object
+    ``{v, title?, kind, data, updated_at?, source_url?}`` validated by the same rules as
+    a script's stdout. Only an id declared in the project's ``.hermes/dashboard.toml``
+    with ``source = "skill"`` is accepted: anything else is ``unknown_block`` or
+    ``not_a_skill_block``, and a malformed envelope is ``bad_payload``. Success caches
+    the result with ``status: "ok"`` and answers ``{ok, block_id, updated_at}``, so the
+    next ``GET /dashboard`` serves the block as ``ok``. Refusals are HTTP 200 with
+    ``ok: false``: ``not_a_project``, ``folder_missing``, ``bad_manifest``,
+    ``unknown_block``, ``not_a_skill_block``, ``bad_payload``; an empty or malformed
+    ``project_id`` is HTTP 400. The project folder is never written.
+    """
+    pid = _dashboard_project_id(payload.get("project_id"))
+    folders, refusal = _dashboard_folders(pid)
+    if refusal is not None or not folders:
+        return refusal or _dashboard_refusal(pid, "not_a_project", f"Project {pid} has no folder.")
+    folder = folders[0]
+    raw_block = payload.get("block_id")
+    block_id = raw_block.strip() if isinstance(raw_block, str) else ""
+    try:
+        result = await asyncio.to_thread(
+            _dashboard().accept_block, pid, str(folder), [str(one) for one in folders],
+            block_id, payload.get("payload"))
+    except Exception as exc:
+        log.warning("project-command-center: dashboard block push failed for %s: %s", pid, exc)
+        return {"ok": False, "code": "upstream_error", "project_id": pid, "path": str(folder),
+                "block_id": block_id,
+                "error": f"The dashboard block for {folder} could not be stored."}
+    return result
+
+
 @router.get("/git/graph")
 async def git_graph(path: str = Query(..., description="Absolute path to the project folder"),
                     limit: int = Query(200),

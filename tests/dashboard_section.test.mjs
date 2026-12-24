@@ -303,3 +303,25 @@ test('a script block refreshes itself with block_id through boardRest, then inva
   assert.doesNotMatch(card, /(?:^|[^.\w])fetch\(/, 'the card never fetches for itself')
   assert.doesNotMatch(card, /\/api\//, 'no direct gateway API path')
 })
+
+test('a skill block shows its source badge, the skill name and the age; missing draws nothing', () => {
+  const card = body('DashboardBlockCard')
+  const styles = dashStyles()
+
+  assert.match(card, /String\(block\.source \|\| 'builtin'\)/, 'the source badge names skill')
+  assert.match(card, /block\.source === 'skill' && block\.skill/,
+    'the skill name is shown only for a skill block that names one')
+  assert.match(card, /style: S\.dashCardSkill, children: String\(block\.skill\)/,
+    'the skill name renders in its own span')
+  assert.match(card, /dashAgeText\(block\.updated_at\)/, 'the age comes from updated_at')
+  assert.match(card, /status === 'missing' && !block\.result/, 'a missing block without result is skipped')
+  const missingAt = card.indexOf("status === 'missing' && !block.result")
+  const skillAt = card.indexOf("block.source === 'skill'")
+
+  assert.ok(missingAt > 0 && skillAt > missingAt, 'the missing guard returns before any skill badge is drawn')
+  assert.ok(card.indexOf('return null') > 0 && card.indexOf('return null') < card.indexOf('return jsxs'),
+    'the missing block returns null instead of a card')
+  assert.match(styles, /dashCardSkill: \{[^}]*var\(--ui-text-tertiary\)/,
+    'the skill name uses a theme text token')
+  assert.doesNotMatch(styles, /#[0-9a-fA-F]{3,8}\b/, 'no hex colour in the dashboard styles')
+})

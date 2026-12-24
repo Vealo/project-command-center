@@ -525,6 +525,8 @@ def _declared_state(block: dict[str, Any], cached: Any) -> dict[str, Any]:
         entry["updated_at"] = cached.get("updated_at")
         entry["duration_ms"] = cached.get("duration_ms", 0)
         entry["input_hash"] = cached.get("input_hash")
+        if isinstance(cached.get("source_url"), str):
+            entry["source_url"] = cached["source_url"]
     else:
         entry["status"] = "missing"
         entry["error"] = None
@@ -1124,6 +1126,97 @@ async def refresh_dashboard(project_id: str, folder: Any, repo: Any, folders: An
     return {"ok": True, "project_id": project_id, "path": path,
             "blocks": result.get("blocks", []), "ran": ran, "errors": errors,
             "manifest": result.get("manifest"), "fetched_at": result.get("fetched_at")}
+
+
+# --- Skill blocks (agent push) ----------------------------------------------
+
+
+def _block_refusal(project_id: str, folder: Any, block_id: Any, code: str, error: str) -> dict[str, Any]:
+    return {"ok": False, "code": code, "error": error, "project_id": project_id,
+            "path": str(Path(folder)), "block_id": block_id if isinstance(block_id, str) else ""}
+
+
+def accept_block(project_id: str, folder: Any, folders: Any, block_id: Any,
+                 payload: Any) -> dict[str, Any]:
+    """Accept an agent's payload for one declared ``source="skill"`` block and cache it.
+
+    Only a block declared in the project's manifest can be written, and only when its
+    source is ``"skill"``: script and builtin blocks are produced by the plugin itself.
+    The payload is a §3 envelope object validated by ``parse_envelope``; anything else is
+    ``bad_payload``. Success stores the envelope as the block ``result`` with
+    ``status: "ok"``, ``updated_at`` now and the current ``input_hash`` (so a moved HEAD
+    or manifest mtime marks it stale on the next read), and answers
+    ``{ok, block_id, updated_at}``. The project folder is never written.
+    """
+    now = _now_iso()
+    path = str(Path(folder))
+    roots = list(folders) if folders else [folder]
+    manifest = read_manifest(roots)
+    if manifest.get("exists") and not manifest.get("ok"):
+        return {**_block_refusal(project_id, folder, block_id, "bad_manifest",
+                                 str(manifest.get("error") or "bad manifest")),
+                "manifest": _manifest_summary(manifest), "fetched_at": now}
+    data = manifest.get("data") if manifest.get("ok") else None
+    declared = data.get("blocks") if isinstance(data, dict) else []
+    declared = declared if isinstance(declared, list) else []
+    bid = block_id.strip() if isinstance(block_id, str) else ""
+    if not _BLOCK_ID_RE.fullmatch(bid):
+        return {**_block_refusal(project_id, folder, bid, "unknown_block",
+                                 f"Block {block_id!r} is not a valid block id."),
+                "fetched_at": now}
+    match = next((block for block in declared
+                  if isinstance(block, dict) and block.get("id") == bid), None)
+    if match is None:
+        return {**_block_refusal(project_id, folder, bid, "unknown_block",
+                                 f"Block {bid!r} is not declared in the manifest."),
+                "fetched_at": now}
+    if match.get("source") != "skill":
+        return {**_block_refusal(project_id, folder, bid, "not_a_skill_block",
+                                 f"Block {bid!r} is not a skill block."),
+                "fetched_at": now}
+    if not isinstance(payload, dict):
+        return {**_block_refusal(project_id, folder, bid, "bad_payload",
+                                 "payload must be a JSON envelope object."),
+                "fetched_at": now}
+    try:
+        text = json.dumps(payload, ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        return {**_block_refusal(project_id, folder, bid, "bad_payload",
+                                 f"payload is not serialisable: {exc}"),
+                "fetched_at": now}
+    parsed = parse_envelope(text)
+    if not parsed.get("ok"):
+        return {**_block_refusal(project_id, folder, bid, "bad_payload",
+                                 str(parsed.get("error") or "invalid envelope")),
+                "fetched_at": now}
+    envelope = parsed["envelope"]
+
+    cache = load_cache(project_id) or {}
+    raw_blocks = cache.get("blocks")
+    cache_blocks: dict[str, Any] = dict(raw_blocks) if isinstance(raw_blocks, dict) else {}
+    entry = declared_block(match)
+    entry["status"] = "ok"
+    entry["result"] = envelope
+    entry["updated_at"] = now
+    entry["duration_ms"] = 0
+    entry["error"] = None
+    entry["input_hash"] = _block_input_hash(match, folder, manifest)
+    if isinstance(envelope.get("source_url"), str):
+        entry["source_url"] = envelope["source_url"]
+    cache_blocks[bid] = entry
+    raw_runs = cache.get("runs")
+    runs: list[dict[str, Any]] = list(raw_runs) if isinstance(raw_runs, list) else []
+    manifest_cache: dict[str, Any] = {}
+    if manifest.get("exists"):
+        manifest_cache = {"path": manifest.get("path"), "mtime": manifest.get("mtime"),
+                          "sha": manifest.get("sha")}
+    snapshot = {
+        "version": CACHE_VERSION, "project_id": project_id, "path": path,
+        "manifest": manifest_cache, "blocks": cache_blocks, "runs": runs,
+        "fetched_at": now,
+    }
+    save_cache(project_id, snapshot)
+    return {"ok": True, "block_id": bid, "updated_at": now}
 
 
 # --- Blocks ------------------------------------------------------------------

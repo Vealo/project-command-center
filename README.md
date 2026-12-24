@@ -37,6 +37,8 @@ Everything about one project without leaving it: token spend, session count, wha
 
 Sessions are grouped by the lane they belong to, each with its own status badge, so you can see what is blocked, what is waiting on review, and what is still moving.
 
+The page also carries a Dashboard section: each project can declare blocks in `.hermes/dashboard.toml` — deterministic script blocks, builtin `git`/`gates` blocks, and semantic skill blocks that an agent fills through `POST /dashboard/block` by the bundled `project-dashboard` skill (see [docs/dashboard-cron.md](./docs/dashboard-cron.md) for the cron job and [docs/dashboard-spec.md](./docs/dashboard-spec.md) for the contract).
+
 ## GitHub, without opening GitHub
 
 Issues and pull requests render the way you expect: real markdown bodies, the full comment thread, reviews, checks, labels, assignees, and avatars that are actually people. You can comment and close from here.
