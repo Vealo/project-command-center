@@ -110,6 +110,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 from fastapi import APIRouter, Body, HTTPException, Query, Response
+from fastapi.responses import JSONResponse
 
 log = logging.getLogger(__name__)
 
@@ -3923,6 +3924,129 @@ async def dashboard_block(payload: dict[str, Any] = Body(default={})) -> dict[st
     return result
 
 
+def _dashboard_cron_project(project_id: str) -> tuple[Optional[Path], Optional[dict[str, Any]]]:
+    """Resolve the project's primary folder for the cron routes, or an ``ok:false`` refusal."""
+    folders, refusal = _dashboard_folders(project_id)
+    if refusal is not None or not folders:
+        source = refusal or {}
+        return None, {
+            "ok": False,
+            "code": source.get("code") or "not_a_project",
+            "error": source.get("error") or f"Project {project_id} has no folder.",
+            "project_id": project_id,
+        }
+    return folders[0], None
+
+
+@router.get("/dashboard/cron")
+async def dashboard_cron_get(project_id: Optional[str] = Query(
+        None, description="The board project id, e.g. p_...")) -> dict[str, Any]:
+    """The project's Hermes cron job and the dashboard schedule form settings.
+
+    Answer ``{ok, project_id, job, settings, defaults, available: {cli, bin}, presets}``. ``job``
+    is the cron record named ``pcc-dashboard-<project_id>`` read from
+    ``<hermes home>/cron/jobs.json`` (read-only) or ``null``. ``settings`` come from
+    ``plugin-data/cron/<project_id>.json``, otherwise from the job, otherwise the defaults.
+    ``available.cli`` is false when no ``hermes`` binary can be found. Refusals are HTTP 200
+    with ``ok: false``: ``not_a_project``, ``folder_missing``; an empty or malformed
+    ``project_id`` is HTTP 400.
+    """
+    pid = _dashboard_project_id(project_id)
+    folder, refusal = _dashboard_cron_project(pid)
+    if refusal is not None or folder is None:
+        return refusal or {"ok": False, "code": "not_a_project",
+                           "error": f"Project {pid} has no folder.", "project_id": pid}
+    try:
+        return await asyncio.to_thread(_dashboard_cron().describe, pid, str(folder))
+    except Exception as exc:
+        log.warning("project-command-center: dashboard cron read failed for %s: %s", pid, exc)
+        return {"ok": False, "code": "cron_failed",
+                "error": "The cron settings could not be read.", "project_id": pid}
+
+
+@router.post("/dashboard/cron")
+async def dashboard_cron_save(payload: dict[str, Any] = Body(default={})) -> Any:
+    """Create or update the project's cron job from ``{project_id, enabled, schedule, agent_blocks}``.
+
+    Without a job ``hermes cron create`` runs (with ``--skill project-dashboard`` when
+    ``agent_blocks`` is true); with one ``hermes cron edit`` updates it (``--add-skill`` /
+    ``--remove-skill project-dashboard`` when the skill toggle changes) and
+    ``hermes cron resume|pause <job_id>`` follows ``enabled``. The answer is the same object as
+    ``GET /dashboard/cron``. A malformed ``project_id`` or ``bad_schedule`` is HTTP 400 (the
+    latter as ``{ok: false, code: "bad_schedule", error}``); ``not_a_project``, ``folder_missing``,
+    ``cli_unavailable`` and ``cron_failed`` are HTTP 200 with ``ok: false``.
+    """
+    pid = _dashboard_project_id(payload.get("project_id"))
+    folder, refusal = _dashboard_cron_project(pid)
+    if refusal is not None or folder is None:
+        return refusal or {"ok": False, "code": "not_a_project",
+                           "error": f"Project {pid} has no folder.", "project_id": pid}
+    cron = _dashboard_cron()
+    raw_schedule = payload.get("schedule")
+    schedule = (str(raw_schedule).strip() if raw_schedule is not None
+                else cron.DEFAULT_SCHEDULE)
+    if not cron.valid_schedule(schedule):
+        return JSONResponse(status_code=400, content={
+            "ok": False, "code": "bad_schedule",
+            "error": (f"Unsupported schedule {raw_schedule!r}: use 30m, 1h, 6h, "
+                      f"every 2h or a 5-field cron expression."),
+            "project_id": pid})
+    settings = {
+        "enabled": bool(payload.get("enabled", cron.DEFAULT_ENABLED)),
+        "schedule": schedule,
+        "agent_blocks": bool(payload.get("agent_blocks", cron.DEFAULT_AGENT_BLOCKS)),
+    }
+    try:
+        return await asyncio.to_thread(cron.apply, pid, str(folder), settings)
+    except Exception as exc:
+        log.warning("project-command-center: dashboard cron save failed for %s: %s", pid, exc)
+        return {"ok": False, "code": "cron_failed",
+                "error": "The cron job could not be updated.", "project_id": pid}
+
+
+@router.post("/dashboard/cron/run")
+async def dashboard_cron_run(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Trigger ``hermes cron run <job_id>`` for ``{project_id}``.
+
+    Answers ``{ok: true, job_id, ran: true}``; a project with no cron job is
+    ``{ok: false, code: "no_job"}``. ``not_a_project``, ``folder_missing``, ``cli_unavailable``
+    and ``cron_failed`` are HTTP 200 with ``ok: false``; a malformed ``project_id`` is HTTP 400.
+    """
+    pid = _dashboard_project_id(payload.get("project_id"))
+    folder, refusal = _dashboard_cron_project(pid)
+    if refusal is not None or folder is None:
+        return refusal or {"ok": False, "code": "not_a_project",
+                           "error": f"Project {pid} has no folder.", "project_id": pid}
+    try:
+        return await asyncio.to_thread(_dashboard_cron().run_now, pid)
+    except Exception as exc:
+        log.warning("project-command-center: dashboard cron run failed for %s: %s", pid, exc)
+        return {"ok": False, "code": "cron_failed",
+                "error": "The cron job could not be started.", "project_id": pid}
+
+
+@router.post("/dashboard/cron/remove")
+async def dashboard_cron_remove(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Delete the project's cron job with ``hermes cron remove <job_id>`` for ``{project_id}``.
+
+    Answers ``{ok: true, removed: true}`` and drops the cached form settings; a project with no
+    cron job is ``{ok: false, code: "no_job"}``. ``not_a_project``, ``folder_missing``,
+    ``cli_unavailable`` and ``cron_failed`` are HTTP 200 with ``ok: false``; a malformed
+    ``project_id`` is HTTP 400.
+    """
+    pid = _dashboard_project_id(payload.get("project_id"))
+    folder, refusal = _dashboard_cron_project(pid)
+    if refusal is not None or folder is None:
+        return refusal or {"ok": False, "code": "not_a_project",
+                           "error": f"Project {pid} has no folder.", "project_id": pid}
+    try:
+        return await asyncio.to_thread(_dashboard_cron().remove, pid)
+    except Exception as exc:
+        log.warning("project-command-center: dashboard cron remove failed for %s: %s", pid, exc)
+        return {"ok": False, "code": "cron_failed",
+                "error": "The cron job could not be removed.", "project_id": pid}
+
+
 @router.get("/git/graph")
 async def git_graph(path: str = Query(..., description="Absolute path to the project folder"),
                     limit: int = Query(200),
@@ -5313,6 +5437,31 @@ def _dashboard() -> Any:
             spec.loader.exec_module(module)
             _dashboard_module = module
     return _dashboard_module
+
+
+_dashboard_cron_lock = threading.Lock()
+_dashboard_cron_module: Any = None
+
+
+def _dashboard_cron() -> Any:
+    """``dashboard_cron.py`` from the plugin root, loaded once by path.
+
+    Same rule as ``dashboard.py`` above: the module is code, not state, and it is not inserted
+    into ``sys.modules`` so a second copy of the plugin under another name cannot inherit it.
+    """
+    global _dashboard_cron_module
+    if _dashboard_cron_module is not None:
+        return _dashboard_cron_module
+    with _dashboard_cron_lock:
+        if _dashboard_cron_module is None:
+            path = Path(__file__).resolve().parent.parent / "dashboard_cron.py"
+            spec = importlib.util.spec_from_file_location("pcc_dashboard_cron", path)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"cannot load {path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _dashboard_cron_module = module
+    return _dashboard_cron_module
 
 
 def _provider_secret_scope(provider: dict[str, Any]) -> dict[str, Any]:

@@ -4,6 +4,13 @@
 задача будит агента, тот обновляет script-блоки через роут плагина, а skill-блоки — через
 скилл `project-dashboard` и `POST /dashboard/block`.
 
+Плагин сам создаёт, правит, ставит на паузу, возобновляет, запускает и удаляет эту задачу
+через CLI `hermes cron` — кнопка «Расписание» в секции Dashboard на странице проекта
+(`GET/POST /dashboard/cron`, `POST /dashboard/cron/run`, `POST /dashboard/cron/remove`;
+см. `docs/backend.md`). Ручная команда `hermes cron create` ниже больше не нужна: она
+приведена для справки и для работы без плагина. Настройки формы кешируются в
+`plugin-data/cron/<project_id>.json`; `jobs.json` плагин только читает.
+
 ## Расписание
 
 - По умолчанию — раз в 60 минут (`0 * * * *`).
@@ -34,7 +41,7 @@
 
 Роуты и коды отказа: `docs/backend.md`. Формат конверта: `docs/dashboard-spec.md` §3.
 
-## Готовая команда Hermes cron
+## Команда Hermes cron (справочно)
 
 ```bash
 hermes cron create "0 * * * *" \
@@ -44,6 +51,12 @@ hermes cron create "0 * * * *" \
   --workdir "<абсолютный путь к папке проекта>" \
   --deliver local
 ```
+
+Плагин собирает тот же промпт сам (`dashboard_cron.default_prompt`) и вызывает CLI с тем же
+argv: `create <schedule> <prompt> --name pcc-dashboard-<id> --workdir <папка> --deliver local`
+(плюс `--skill project-dashboard`, если включены skill-блоки), `edit <job_id> --schedule …
+--prompt … --name … --deliver local --workdir …` (плюс `--add-skill`/`--remove-skill
+project-dashboard`), `resume`/`pause`, `run`, `remove`.
 
 Через инструмент `cronjob_manage` — то же самое: расписание `0 * * * *` (или `every 1h`),
 привязать скилл `project-dashboard`, промпт выше, доставка `local`.
@@ -59,11 +72,17 @@ curl -sS -X POST "http://127.0.0.1:9119/api/plugins/project-command-center/dashb
 
 ## Включить / выключить
 
-- Создание: команда выше (или `cronjob_manage` по запросу владельца).
-- Список: `hermes cron list`.
-- Пауза: `hermes cron pause pcc-dashboard-<project_id>`.
-- Возобновить: `hermes cron resume pcc-dashboard-<project_id>`.
-- Удалить: `hermes cron remove pcc-dashboard-<project_id>`.
-- Разовый запуск: `hermes cron run pcc-dashboard-<project_id>`.
+- Создание и правка: кнопка «Расписание» в секции Dashboard (плагин вызывает `hermes cron
+  create`/`edit` и `pause`/`resume` по флажку «Автообновление»); вручную — команда выше.
+- Список: `hermes cron list` (`--all` — с выключенными).
+- Пауза: `hermes cron pause <job_id>`.
+- Возобновить: `hermes cron resume <job_id>`.
+- Удалить: `hermes cron remove <job_id>`.
+- Разовый запуск: `hermes cron run <job_id>`.
 
-Плагин сам cron-задачи не создаёт и не меняет: это действие владельца или агента по его запросу.
+Имя задачи детерминированное — `pcc-dashboard-<project_id>`, одна задача на проект; без
+задачи `run` и `remove` отвечают `no_job`. Мутации cron-стора идут только через CLI (он
+держит блокировку и id); плагин читает `~/.hermes/cron/jobs.json` только на чтение и не
+пишет в `state.db` и папку проекта. Если бинарник `hermes` не найден
+(`HERMES_CRON_BIN` → `which hermes` → `~/.local/bin/hermes`), `GET /dashboard/cron` отвечает
+`available.cli=false`, а роуты мутаций — `cli_unavailable`.
