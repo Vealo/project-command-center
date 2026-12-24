@@ -3,7 +3,7 @@ schema: roadmap/v1
 id: roadmap-2026-001-pcc-dashboard
 name: "Project Command Center: дашборды проектов — roadmap и волны реализации"
 type: roadmap
-version: 1.3.0
+version: 1.4.0
 status: active
 freeze: false
 date: 2026-12-24
@@ -179,6 +179,8 @@ relations:
 - примеры `.hermes/dashboard.toml`, скрипта-блока с JSON-конвертом, `.hermes/gates.json`;
 - сухой прогон на Plantixa: манифест и блоки получаются из её фактических данных.
 
+**Статус (2026-12-24): реализовано.** IMP-2026-107 закрыт (`status: done`, `finalization_status: closed`, коммит `272e385`); скилл `skills/project-dashboard-init/SKILL.md`, примеры в `examples/` (включая черновик манифеста для Plantixa на 5 блоков).
+
 **После волны:** открывает Волну 5 (по мере надобности).
 
 ### Волна 5 — Зрелость
@@ -197,6 +199,10 @@ relations:
 - `history[]` ≤ 10 на блок и `GET /dashboard/history`;
 - `source_url` рисуется ссылкой (https) или открывается через роут плагина (внутри проекта);
 - `GET /dashboard/export?project_id=…` отдаёт автономный HTML (`text/html`, inline-CSS).
+
+**Статус (2026-12-24): реализовано.** IMP-2026-108 закрыт (`status: done`, `finalization_status: closed`, коммит `4f027ce`): `history[]` ≤ 10, `GET /dashboard/history`, `source_url` (https и `GET /dashboard/file`), `GET /dashboard/export` (автономный HTML, `empty_dashboard`). Итоговые гейты: node 304 / 303 pass / 1 fail (предсуществующий `graph_layout`), python-сьюты зелёные, `hermes plugins validate .` passed.
+
+**Итог: все пять волн реализованы (2026-12-24).**
 
 ## Риски
 

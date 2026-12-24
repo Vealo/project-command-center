@@ -4,7 +4,7 @@ id: imp-2026-107-dashboard-authoring-skill
 name: "Дашборд проекта: скилл авторства — агент сам составляет .hermes/dashboard.toml"
 type: imp
 version: 1.0.0
-status: ready
+status: done
 date: 2026-12-24
 author: Hermes
 tags: [dashboard, skill, authoring]
@@ -14,10 +14,10 @@ baseline_commit: b77a864
 wave: 4
 phases: 2
 phase_statuses:
-  P1: pending
-  P2: pending
-progress: 0/2
-finalization_status: pending
+  P1: done
+  P2: done
+progress: 2/2
+finalization_status: closed
 ---
 
 # Дашборд проекта: скилл авторства
@@ -89,12 +89,17 @@ IMPD-02 (манифест), IMPD-03 (скрипты), IMPD-04 (рендеры), 
 
 ## Definition of Done
 
-- [ ] AC-107-1…AC-107-3 подтверждены.
-- [ ] Коммит `feat(dashboard): authoring skill for per-project dashboards`.
+- [x] AC-107-1…AC-107-3 подтверждены.
+- [x] Коммит `feat(dashboard): authoring skill for per-project dashboards`.
 
 ## Finalization audit
 
-Заполняется при закрытии (приложить вывод `GET /dashboard` для Plantixa).
+2026-12-24, выполнено (один коммит, ветка `feat/session-actions-and-providers`).
+
+- Коммит: `272e385` — feat(dashboard): authoring skill for per-project dashboards.
+- Гейты: `hermes plugins validate .` passed; примеры разобраны read-only: `examples/dashboard.toml` (3 блока) и `examples/plantixa-dashboard.toml` (5 блоков) проходят `dashboard.read_manifest` с `ok:true, warnings:[]`; `examples/block-script.sh` печатает валидные конверты §3; в `~/Projects/plantixa` ничего не записано.
+- Приёмка: оркестратор перезапустил гейты сам: node 304 / 303 pass / 1 fail (предсуществующий `graph_layout`), python-сьюты зелёные, `hermes plugins validate .` passed.
+- Остаток: черновик манифеста для Plantixa лежит в `examples/plantixa-dashboard.toml` (5 блоков); применение к Plantixa (положить `.hermes/dashboard.toml`, скрипт в `scripts/dashboard-imp.sh`, реальный `make verify` → `.hermes/gates.json`) — по `skills/project-dashboard-init/SKILL.md`, в `~/Projects/plantixa` агент ничего не писал.
 
 ## Closure
 
