@@ -1,6 +1,18 @@
+---
+schema: spec/v1
+id: spec-2026-010-pcc-project-dashboard
+name: "Project Command Center: постоянные дашборды проектов"
+type: spec
+version: 1.0.0
+status: active
+date: 2026-12-24
+author: Hermes
+tags: [pcc, plugin, dashboard]
+---
+
 # Project dashboards — спецификация
 
-Статус: draft → ready (после брифа 2026-12-24). Источник решений:
+Статус: active (v1.0.0, после брифа 2026-12-24). Источник решений:
 `docs/dashboard-decisions.md`. Рядом: `dashboard-roadmap.md`, `dashboard-plans.md`.
 
 Цель: у каждого проекта Hermes на странице проекта в PCC появляется постоянный дашборд — набор

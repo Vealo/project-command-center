@@ -11,6 +11,7 @@ tags: [dashboard, plugin, ui]
 spec_ref: docs/dashboard-spec.md
 spec_revision: 1
 baseline_commit: b77a864
+wave: 2
 phases: 2
 phase_statuses:
   P1: pending

@@ -11,6 +11,7 @@ tags: [dashboard, plugin, backend, skill, cron]
 spec_ref: docs/dashboard-spec.md
 spec_revision: 1
 baseline_commit: b77a864
+wave: 3
 phases: 3
 phase_statuses:
   P1: pending
