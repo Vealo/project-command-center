@@ -142,7 +142,9 @@ relations:
 **Цель:** смысловые блоки заполняет агент по скиллу `project-dashboard`, запуск — Hermes cron
 (агент кладёт payload в кеш через `POST /dashboard/block`); `due` подсказывает, что пересчитать.
 
-**Входит:** IMP-2026-106 (`POST /dashboard/block`, скилл `project-dashboard`, cron-обвязка).
+**Входит:** IMP-2026-106 (`POST /dashboard/block`, скилл `project-dashboard`, cron-обвязка) и
+IMP-2026-109 (cron-задача на проект, управляемая из плагина: роуты `/dashboard/cron` и форма
+«Расписание» в секции Dashboard).
 
 **Планы волны (`status: ready`):**
 [imp-2026-106-dashboard-skill-blocks](plans/imp-2026-106-dashboard-skill-blocks.md).
