@@ -2977,6 +2977,68 @@ const S = {
   },
   folderCheck: { margin: 0, accentColor: 'var(--ui-accent)' },
   folderNote: { fontSize: '0.6875rem', color: 'var(--ui-text-quaternary)' },
+  // The Dashboard section on the project page: builtin git and gates blocks in one quiet panel.
+  // Colours come from the theme tokens only; tones are text colours, never a filled tag.
+  dashSection: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 8,
+    padding: 10,
+    flex: 'none',
+    minWidth: 0,
+    borderRadius: 10,
+    border: '1px solid color-mix(in srgb, var(--ui-stroke-secondary) 55%, transparent)',
+    background: 'color-mix(in srgb, var(--ui-bg-elevated) 45%, transparent)'
+  },
+  dashHead: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 },
+  dashBlocks: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 },
+  dashCard: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 8,
+    padding: '8px 10px',
+    minWidth: 0,
+    borderRadius: 8,
+    border: '1px solid color-mix(in srgb, var(--ui-stroke-secondary) 40%, transparent)'
+  },
+  dashCardHead: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 },
+  dashCardTitle: { fontSize: '0.8125rem', fontWeight: 600, color: 'var(--ui-text-secondary)' },
+  dashMetrics: { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 8, minWidth: 0 },
+  dashMetric: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+    padding: '6px 8px',
+    minWidth: 0,
+    borderRadius: 6,
+    background: 'color-mix(in srgb, var(--ui-bg-quaternary) 55%, transparent)'
+  },
+  dashMetricLabel: {
+    fontSize: '0.6875rem',
+    color: 'var(--ui-text-quaternary)',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap'
+  },
+  dashMetricValue: {
+    fontSize: '0.8125rem',
+    fontWeight: 600,
+    color: 'var(--ui-text-primary)',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis'
+  },
+  dashMetricHint: {
+    fontSize: '0.6875rem',
+    color: 'var(--ui-text-tertiary)',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap'
+  },
+  dashToneOk: { color: 'var(--ui-green)' },
+  dashToneWarn: { color: 'var(--ui-orange)' },
+  dashToneBad: { color: 'var(--dt-destructive)' },
+  dashToneNeutral: { color: 'var(--ui-text-secondary)' },
+  dashError: { fontSize: '0.75rem', lineHeight: 1.45, color: 'var(--dt-destructive)' },
   // The GitHub surface: one accent at most per row, separators between rows and
   // nothing else. Everything here is small type over tabular numerals.
   ghHead: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 },
@@ -11033,6 +11095,117 @@ function ProjectFoldersPanel({ project, projectId }) {
   })
 }
 
+function DashboardBlockCard({ block }) {
+  const items = useMemo(() => {
+    const data = block && block.result && block.result.data
+    const list = data && Array.isArray(data.items) ? data.items : []
+
+    return list.filter(item => item && typeof item === 'object')
+  }, [block])
+  const toneStyle = tone =>
+    tone === 'ok'
+      ? S.dashToneOk
+      : tone === 'bad'
+        ? S.dashToneBad
+        : tone === 'warn'
+          ? S.dashToneWarn
+          : S.dashToneNeutral
+
+  return jsxs('div', {
+    style: S.dashCard,
+    children: [
+      jsxs('div', {
+        style: S.dashCardHead,
+        children: [
+          jsx('span', { style: S.dashCardTitle, children: String(block.title || block.id || 'Block') }),
+          jsx(Badge, { size: 'xs', variant: 'muted', children: String(block.source || 'builtin') })
+        ]
+      }),
+      items.length
+        ? jsx('div', {
+            style: S.dashMetrics,
+            children: items.map((item, index) =>
+              jsxs(
+                'div',
+                {
+                  style: S.dashMetric,
+                  children: [
+                    jsx('span', { style: S.dashMetricLabel, children: String(item.label || '') }),
+                    jsx('span', {
+                      style: { ...S.dashMetricValue, ...toneStyle(item.tone) },
+                      children: item.value == null ? '' : String(item.value)
+                    }),
+                    item.hint ? jsx('span', { style: S.dashMetricHint, children: String(item.hint) }) : null
+                  ]
+                },
+                `${block.id || 'block'}-${index}`
+              )
+            )
+          })
+        : null,
+      block.error ? jsx('div', { role: 'alert', style: S.dashError, children: String(block.error) }) : null
+    ]
+  })
+}
+
+function DashboardSection({ projectId, folder = '' }) {
+  const [spin, setSpin] = useState(false)
+  const dashboardQuery = useQuery({
+    enabled: Boolean(projectId),
+    queryKey: [QUERY_ROOT, 'dashboard', projectId],
+    queryFn: () => boardRest(`/dashboard?project_id=${encodeURIComponent(projectId || '')}`),
+    refetchInterval: 60000,
+    staleTime: 15000,
+    retry: false
+  })
+  const blocks = useMemo(() => {
+    const list = dashboardQuery.data && Array.isArray(dashboardQuery.data.blocks) ? dashboardQuery.data.blocks : []
+
+    return list.filter(block => block && typeof block === 'object')
+  }, [dashboardQuery.data])
+  const refresh = () => {
+    if (spin) return
+    setSpin(true)
+    boardRest('/dashboard/refresh', { method: 'POST', body: { project_id: projectId } })
+      .then(res => {
+        if (!res || res.ok === false) throw new Error((res && res.error) || 'The dashboard did not refresh.')
+
+        return queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, 'dashboard', projectId] })
+      })
+      .catch(err => host.notify({ kind: 'warning', message: String((err && err.message) || err) }))
+      .finally(() => setSpin(false))
+  }
+
+  if (!blocks.length) return null
+
+  return jsxs('section', {
+    'aria-label': 'Dashboard',
+    style: S.dashSection,
+    children: [
+      jsxs('div', {
+        style: S.dashHead,
+        children: [
+          jsx('span', { style: S.stripTitle, children: 'Dashboard' }),
+          spin ? jsx(Codicon, { name: 'loading', size: '0.75rem', spinning: true }) : null,
+          jsx('span', { style: S.grow }),
+          jsx(Button, {
+            'aria-label': 'Refresh dashboard',
+            disabled: spin,
+            onClick: refresh,
+            size: 'xs',
+            variant: 'ghost',
+            children: 'Обновить'
+          })
+        ]
+      }),
+      jsx('div', {
+        style: S.dashBlocks,
+        children: blocks.map(block => jsx(DashboardBlockCard, { block, key: block.id || block.title }))
+      })
+    ]
+  })
+}
+
 function ProjectDetailPage() {
   const projectId = useValue($openProject)
   const statuses = useValue($statuses)
@@ -11392,6 +11565,7 @@ function ProjectDetailPage() {
             ]
           }),
           jsx(ProjectFoldersPanel, { project, projectId: project.id }),
+          jsx(DashboardSection, { folder: path, projectId: project.id }),
           path ? jsx(GithubSection, { folder: path, mainSessions: folderSessions, projectId: project.id, sessionsByBranch }) : null,
           jsxs('div', {
             style: { display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 },

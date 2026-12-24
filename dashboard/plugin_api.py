@@ -663,7 +663,7 @@ async def _repo_payload(folder: Path, root: Optional[str], error: Optional[str])
         "path": str(folder), "root": root, "root_matches_path": bool(root) and inside_root is None,
         "inside_root": inside_root,
         "remote": None, "owner": None, "repo": None,
-        "branch": None, "detached": False,
+        "branch": None, "head": None, "detached": False,
         "dirty": {"count": 0, "staged": 0, "unstaged": 0, "untracked": 0},
         "ahead": 0, "behind": 0, "branches": [],
     }
@@ -687,14 +687,17 @@ async def _repo_payload(folder: Path, root: Optional[str], error: Optional[str])
         payload["remote"] = remote_url
         payload["owner"], payload["repo"] = _parse_remote(remote_url)
 
-    branch_raw, status_raw, refs_raw, ahead_behind = await asyncio.gather(
+    branch_raw, head_raw, status_raw, refs_raw, ahead_behind = await asyncio.gather(
         _git(root, "symbolic-ref", "--quiet", "--short", "HEAD"),
+        _git(root, "rev-parse", "--short", "HEAD"),
         _git(root, "status", "--porcelain"),
         _git(root, "for-each-ref", "--sort=-committerdate", f"--format={_REF_FORMAT}", "refs/heads"),
         _ahead_behind(root),
         return_exceptions=True,
     )
 
+    if isinstance(head_raw, str) and head_raw.strip():
+        payload["head"] = head_raw.strip()
     if isinstance(branch_raw, str) and branch_raw.strip():
         payload["branch"] = branch_raw.strip()
     elif isinstance(branch_raw, BaseException):
@@ -2065,7 +2068,8 @@ def _repo_failure(path: str, code: str, error: str, detail: Optional[str]) -> di
     """A /repo payload for a folder that cannot be read, same shape as a cold read."""
     return {"ok": False, "code": code, "error": error, "detail": detail, "warning": None,
             "path": path, "root": None, "root_matches_path": False, "inside_root": None,
-            "remote": None, "owner": None, "repo": None, "branch": None, "detached": False,
+            "remote": None, "owner": None, "repo": None, "branch": None, "head": None,
+            "detached": False,
             "dirty": {"count": 0, "staged": 0, "unstaged": 0, "untracked": 0},
             "ahead": 0, "behind": 0, "branches": []}
 
@@ -3520,7 +3524,15 @@ async def repo(path: str = Query(..., description="Absolute path to the project 
         folder = _resolve_folder(path)
     except _FolderMissing as exc:
         return _repo_failure(exc.path, "folder_missing", f"Folder not found: {exc.path}", exc.path)
+    return await _repo_read(folder)
 
+
+async def _repo_read(folder: Path) -> dict[str, Any]:
+    """The ``/repo`` payload for an already-resolved project folder.
+
+    Shared with the dashboard read so a ``git`` block takes the same branch, HEAD and dirty counts
+    without the plugin calling its own HTTP route.
+    """
     root: Optional[str] = None
     error: Optional[str] = None
     try:
@@ -3541,6 +3553,108 @@ async def repo(path: str = Query(..., description="Absolute path to the project 
     payload = await _repo_payload(folder, root, error)
     _cache_put(key, payload, ttl=REPO_TTL)
     return payload
+
+
+# --- Dashboard ---------------------------------------------------------------
+
+# ``dashboard.py`` builds the builtin blocks and owns the cache; these two routes resolve the
+# project's folder from ``board.db`` read-only and feed it the existing ``/repo`` payload. The
+# manifest is not read here (that is a later slice): ``manifest.exists`` is always false and no
+# script or command is ever run.
+_DASHBOARD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
+def _dashboard_project_id(raw: Any) -> str:
+    pid = str(raw or "").strip()
+    if not pid or not _DASHBOARD_ID_RE.fullmatch(pid):
+        raise HTTPException(status_code=400, detail="project_id is required and must be a plain id")
+    return pid
+
+
+def _dashboard_refusal(project_id: str, code: str, error: str,
+                       path: Optional[str] = None) -> dict[str, Any]:
+    return {"ok": False, "code": code, "error": error, "project_id": project_id, "path": path,
+            "manifest": {"exists": False}, "blocks": [], "fetched_at": _now_iso()}
+
+
+def _dashboard_folder(project_id: str) -> tuple[Optional[Path], Optional[dict[str, Any]]]:
+    """The project's primary folder from ``board.db``, or an ``ok:false`` refusal payload.
+
+    A project the board has never synced, or one with no folder attached, is ``not_a_project``;
+    a folder that no longer exists on disk is ``folder_missing``. Both are HTTP 200 states.
+    """
+    try:
+        project = _board_store().get_project(project_id)
+    except Exception as exc:
+        return None, _board_failure(exc, project_id=project_id, path=None,
+                                    manifest={"exists": False}, blocks=[],
+                                    fetched_at=_now_iso())
+    paths = [str(item) for item in ((project or {}).get("paths") or []) if str(item).strip()]
+    if not project or not paths:
+        return None, _dashboard_refusal(project_id, "not_a_project",
+                                        f"Project {project_id} has no folder on this machine.")
+    raw = paths[0]
+    folder = Path(raw).expanduser()
+    if not folder.is_absolute():
+        return None, _dashboard_refusal(project_id, "folder_missing",
+                                        f"Folder not found: {raw}", raw)
+    try:
+        resolved = folder.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None, _dashboard_refusal(project_id, "folder_missing",
+                                        f"Folder not found: {raw}", raw)
+    if not resolved.is_dir():
+        return None, _dashboard_refusal(project_id, "folder_missing",
+                                        f"Folder not found: {raw}", raw)
+    return resolved, None
+
+
+@router.get("/dashboard")
+async def dashboard(project_id: Optional[str] = Query(
+        None, description="The board project id, e.g. p_...")) -> dict[str, Any]:
+    """The project's dashboard: builtin ``git`` and ``gates`` blocks plus the local cache state.
+
+    Answer ``{ok, project_id, path, manifest, blocks, fetched_at}``; ``manifest.exists`` is always
+    false in this slice (the manifest is a later feature). A project that is not on the board or
+    has no folder is ``not_a_project``; a folder that is gone is ``folder_missing`` — both HTTP
+    200 with ``ok: false``. An empty or malformed ``project_id`` is HTTP 400. No block is built
+    without input data, so a project with no git and no ``.hermes/gates.json`` answers blocks: [].
+    """
+    pid = _dashboard_project_id(project_id)
+    folder, refusal = _dashboard_folder(pid)
+    if refusal is not None or folder is None:
+        return refusal or _dashboard_refusal(pid, "not_a_project", f"Project {pid} has no folder.")
+    repo_payload = await _repo_read(folder)
+    try:
+        return await asyncio.to_thread(_dashboard().read_dashboard, pid, str(folder), repo_payload)
+    except Exception as exc:  # a broken cache or module never turns the page into a 500
+        log.warning("project-command-center: dashboard read failed for %s: %s", pid, exc)
+        return {"ok": False, "code": "upstream_error",
+                "error": f"The dashboard of {folder} could not be read.", "project_id": pid,
+                "path": str(folder), "manifest": {"exists": False}, "blocks": [],
+                "fetched_at": _now_iso()}
+
+
+@router.post("/dashboard/refresh")
+async def dashboard_refresh(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Recompute the builtin dashboard blocks for ``{project_id}`` and return ``{ok, blocks}``.
+
+    Synchronous and idempotent; no command is taken from the body and no script runs in this
+    slice. The same refusal codes as ``GET /dashboard`` apply, with HTTP 200 and ``ok: false``.
+    """
+    pid = _dashboard_project_id(payload.get("project_id"))
+    folder, refusal = _dashboard_folder(pid)
+    if refusal is not None or folder is None:
+        return refusal or _dashboard_refusal(pid, "not_a_project", f"Project {pid} has no folder.")
+    repo_payload = await _repo_read(folder)
+    try:
+        result = await asyncio.to_thread(_dashboard().read_dashboard, pid, str(folder),
+                                         repo_payload)
+    except Exception as exc:
+        log.warning("project-command-center: dashboard refresh failed for %s: %s", pid, exc)
+        return {"ok": False, "code": "upstream_error", "blocks": [],
+                "error": f"The dashboard of {folder} could not be refreshed.", "project_id": pid}
+    return {"ok": True, "blocks": result.get("blocks", [])}
 
 
 @router.get("/git/graph")
@@ -4907,6 +5021,32 @@ def _handoff() -> Any:
             spec.loader.exec_module(module)
             _handoff_module = module
     return _handoff_module
+
+
+_dashboard_lock = threading.Lock()
+_dashboard_module: Any = None
+
+
+def _dashboard() -> Any:
+    """``dashboard.py`` from the plugin root, loaded once by path.
+
+    Same rule as ``board_store.py``, ``providers.py`` and ``handoff.py``: the module is code, not
+    state, and it is not inserted into ``sys.modules`` so a second copy of the plugin under
+    another name cannot inherit it.
+    """
+    global _dashboard_module
+    if _dashboard_module is not None:
+        return _dashboard_module
+    with _dashboard_lock:
+        if _dashboard_module is None:
+            path = Path(__file__).resolve().parent.parent / "dashboard.py"
+            spec = importlib.util.spec_from_file_location("pcc_dashboard", path)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"cannot load {path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _dashboard_module = module
+    return _dashboard_module
 
 
 def _provider_secret_scope(provider: dict[str, Any]) -> dict[str, Any]:
