@@ -1,0 +1,14 @@
+{
+  "verify": {
+    "status": "ok",
+    "exit_code": 0,
+    "summary": "example: 42 passed; type-check, lint and build ok",
+    "at": "2026-12-24T15:10:00+03:00"
+  },
+  "migrations": {
+    "status": "ok",
+    "exit_code": 0,
+    "summary": "example: fresh upgrade, downgrade and re-upgrade ok (disposable PostgreSQL)",
+    "at": "2026-12-24T15:12:00+03:00"
+  }
+}

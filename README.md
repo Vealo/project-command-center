@@ -39,6 +39,15 @@ Sessions are grouped by the lane they belong to, each with its own status badge,
 
 The page also carries a Dashboard section: each project can declare blocks in `.hermes/dashboard.toml` — deterministic script blocks, builtin `git`/`gates` blocks, and semantic skill blocks that an agent fills through `POST /dashboard/block` by the bundled `project-dashboard` skill (see [docs/dashboard-cron.md](./docs/dashboard-cron.md) for the cron job and [docs/dashboard-spec.md](./docs/dashboard-spec.md) for the contract).
 
+## Bundled skills
+
+Two skills ship with the plugin:
+
+- `project-dashboard` — fills the declared `source = "skill"` blocks: reads the project's plans and artifacts, builds the JSON envelope and pushes it through `POST /dashboard/block` ([skills/project-dashboard/SKILL.md](./skills/project-dashboard/SKILL.md)).
+- `project-dashboard-init` — authors a dashboard for a project: on a request like "set up a dashboard for project X" it inspects the folder (project skill, `scripts/`, plans, artifacts, `git log`), picks blocks (builtin `git`/`gates` first, script blocks for deterministic numbers, skill blocks for meaning), writes `.hermes/dashboard.toml` (TOML only) plus any helper scripts, and verifies the result with `GET /dashboard` ([skills/project-dashboard-init/SKILL.md](./skills/project-dashboard-init/SKILL.md)).
+
+Runnable examples live in [examples/](./examples): a three-block manifest ([dashboard.toml](./examples/dashboard.toml)), a script that prints the JSON envelope ([block-script.sh](./examples/block-script.sh)), the `.hermes/gates.json` shape ([gates.json](./examples/gates.json)) and a draft manifest for Plantixa ([plantixa-dashboard.toml](./examples/plantixa-dashboard.toml)).
+
 ## GitHub, without opening GitHub
 
 Issues and pull requests render the way you expect: real markdown bodies, the full comment thread, reviews, checks, labels, assignees, and avatars that are actually people. You can comment and close from here.

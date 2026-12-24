@@ -1,0 +1,49 @@
+# Example .hermes/dashboard.toml for one project folder.
+#
+# TOML only: the plugin runtime has no PyYAML and parses this file with stdlib tomllib.
+# Copy the script you declare into the project (for example scripts/block-script.sh from
+# examples/block-script.sh, chmod +x) and run the project-folder command executable.
+# The plugin runs `command` with cwd = the project folder, argv only (no shell); the first
+# element must be a relative path inside the project folder. See docs/dashboard-spec.md.
+
+version = 1
+
+[refresh]
+ttl = 3600          # default TTL for blocks, seconds
+timeout = 30        # default timeout for script blocks, seconds (max 120)
+
+# Script block, kind = metrics: deterministic numbers (one JSON envelope on stdout).
+[[blocks]]
+id = "repo-metrics"
+title = "Repo metrics"
+kind = "metrics"
+source = "script"
+command = ["scripts/block-script.sh", "--metrics"]
+priority = 20
+ttl = 900
+timeout = 15
+
+# Script block, kind = table: deterministic rows (columns ≤ 8, rows ≤ 200).
+[[blocks]]
+id = "imp-plans"
+title = "IMP plans"
+kind = "table"
+source = "script"
+command = ["scripts/block-script.sh", "--table"]
+priority = 30
+ttl = 900
+timeout = 15
+
+# Skill block, kind = markdown: semantic content the agent fills through
+# POST /dashboard/block by the project-dashboard skill; missing until pushed.
+[[blocks]]
+id = "next"
+title = "What next"
+kind = "markdown"
+source = "skill"
+skill = "project-dashboard"
+priority = 50
+ttl = 21600
+
+# Builtin git and gates blocks need no declaration: git appears when the folder is a git
+# work tree, gates when .hermes/gates.json exists (see examples/gates.json).

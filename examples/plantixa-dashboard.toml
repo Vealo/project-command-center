@@ -1,0 +1,102 @@
+# Plantixa: draft of .hermes/dashboard.toml authored by the project-dashboard-init skill (IMP-107).
+#
+# Facts read from ~/Projects/plantixa on 2026-12-24 (no files were written there):
+# - git: branch main, HEAD 25e2d60 (merge codex/botanical-album -> main, 24 IMP closed),
+#   clean work tree; last commits 2259330 audit HTML, 5558236 gate evidence, 12c9c0c IMP-039..042.
+# - docs/plans/imp/: 24 IMP plans (IMP-2026-019..042), all with finalization_status = closed
+#   (frontmatter still carries status = active, progress N/N); 15 older plans are archived in
+#   docs/plans/imp/archive/ (001..015).
+# - docs/plans/BACKLOG.md: 15 open BL-* rows with return triggers (BL-025, 026, 061, 062,
+#   065..073, 075, 076); BL-045, BL-064, BL-074 are closed/removed.
+# - docs/architecture/roadmaps/roadmap-2026-001-plantixa.md: W0 Платформа (parallel W1),
+#   W1 Каталог и доверие, W2 Поиск/вишлист/контент/SEO, W3 Сообщество и рост,
+#   W4 Масштаб, W5 Следующие срезы.
+# - artifacts/overview-2026-12-23/OVERVIEW-2026-12-23.html (сделано/предстоит, ветка
+#   codex/botanical-album, 112e9a1) and artifacts/audit-2026-12-24/REMAINING-2026-12-24.html
+#   (аудит остатка 2026-12-24 16:32: W0 8/10, W1 100%, W2 ~40%, W4 ~40%, W3 0%, W5 0%;
+#   make verify EXIT=0 545 backend / 423 frontend, verify-migrations EXIT=0, verify-e2e 2 passed;
+#   owner decisions: SMTP + mail domain, editorial release of articles, legal decision on W5,
+#   delete legacy-domain DNS record; merge in main is now 25e2d60).
+# - Gates: `make verify`, `make verify-migrations`, `make verify-e2e` (Docker compose + .env).
+# - .hermes/ does not exist yet and .hermes is not in .gitignore.
+#
+# Builtin blocks `git` and `gates` are not declared here. `git` appears by itself (main,
+# 25e2d60, clean); `gates` appears after a real `make verify` / `make verify-migrations`
+# run writes .hermes/gates.json in the shape of examples/gates.json. Do not copy old
+# audit numbers into gates.json — run the gate and record its own output.
+#
+# To apply this draft to Plantixa (the init skill performs these steps; nothing here is
+# written into ~/Projects/plantixa automatically):
+#   1. mkdir -p ~/Projects/plantixa/.hermes
+#   2. copy this file to ~/Projects/plantixa/.hermes/dashboard.toml
+#   3. copy examples/block-script.sh to ~/Projects/plantixa/scripts/dashboard-imp.sh, chmod +x
+#      (supports --metrics, --table, --backlog; reads git, IMP frontmatter, BACKLOG.md)
+#   4. optionally write .hermes/gates.json after a real verify run
+#   5. check GET /dashboard?project_id=<id> and POST /dashboard/refresh
+#   6. skill blocks `next` and `roadmap` are filled by the project-dashboard skill:
+#      POST /dashboard/block with payload kind matching the block kind
+
+version = 1
+
+[refresh]
+ttl = 3600
+timeout = 30
+
+# Deterministic numbers: HEAD short, tracked files, 24 IMP plans, 24 closed, 0 open.
+[[blocks]]
+id = "imp"
+title = "IMP progress"
+kind = "metrics"
+source = "script"
+command = ["scripts/dashboard-imp.sh", "--metrics"]
+priority = 10
+ttl = 900
+timeout = 15
+
+# Table of docs/plans/imp/*.md frontmatter: IMP id, status, progress, finalization.
+[[blocks]]
+id = "imp-plans"
+title = "IMP plans"
+kind = "table"
+source = "script"
+command = ["scripts/dashboard-imp.sh", "--table"]
+priority = 20
+ttl = 900
+timeout = 15
+
+# Table of docs/plans/BACKLOG.md rows: ID, section, problem (15 open items with triggers).
+[[blocks]]
+id = "backlog"
+title = "Backlog"
+kind = "table"
+source = "script"
+command = ["scripts/dashboard-imp.sh", "--backlog"]
+priority = 30
+ttl = 3600
+timeout = 15
+
+# Meaning: what is left — owner decisions from audit-2026-12-24 (SMTP/mail domain, editorial
+# release of 26 articles, legal decision on W5, legacy DNS record), W0 leftovers (IDEA-36
+# ADR journal, IDEA-39 backlog review), next waves W2/W3. Filled by project-dashboard as
+# markdown; source_url should point to
+# artifacts/audit-2026-12-24/REMAINING-2026-12-24.html or the roadmap.
+[[blocks]]
+id = "next"
+title = "What next"
+kind = "markdown"
+source = "skill"
+skill = "project-dashboard"
+priority = 50
+ttl = 21600
+
+# Meaning: roadmap waves readiness (W0..W5: W1 100%, W0 ~80%, W2 ~40%, W4 ~40%, W3 0%, W5 0%)
+# from roadmap-2026-001-plantixa.md and the 2026-12-24 audit. Filled as a list payload by
+# project-dashboard (one item per wave with hint = readiness / next step).
+[[blocks]]
+id = "roadmap"
+title = "Roadmap waves"
+kind = "list"
+source = "skill"
+skill = "project-dashboard"
+priority = 60
+ttl = 21600
