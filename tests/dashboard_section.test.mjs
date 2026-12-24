@@ -90,17 +90,18 @@ test('the header says Dashboard and refresh POSTs /dashboard/refresh, then inval
 
 test('metrics render label / value / tone / hint as chips', () => {
   const card = body('DashboardBlockCard')
+  const renderer = body('DashboardBlockBody')
 
   assert.match(card, /block\.result && block\.result\.data/, 'metrics come from the block result data')
-  assert.match(card, /Array\.isArray\(data\.items\)/, 'items are the metrics list')
-  assert.match(card, /S\.dashMetrics/, 'metrics lay out as a grid')
-  assert.match(card, /item\.label/, 'each chip has a label')
-  assert.match(card, /item\.value/, 'each chip has a value')
-  assert.match(card, /item\.hint/, 'each chip has an optional hint')
-  assert.match(card, /toneStyle\(item\.tone\)/, 'the value colour is driven by the tone')
-  assert.match(card, /tone === 'ok'/, 'ok has its own tone')
-  assert.match(card, /tone === 'bad'/, 'bad has its own tone')
-  assert.match(card, /tone === 'warn'/, 'warn has its own tone')
+  assert.match(renderer, /Array\.isArray\(data\.items\)/, 'items are the metrics list')
+  assert.match(renderer, /S\.dashMetrics/, 'metrics lay out as a grid')
+  assert.match(renderer, /item\.label/, 'each chip has a label')
+  assert.match(renderer, /item\.value/, 'each chip has a value')
+  assert.match(renderer, /item\.hint/, 'each chip has an optional hint')
+  assert.match(renderer, /toneStyle\(item\.tone\)/, 'the value colour is driven by the tone')
+  assert.match(renderer, /tone === 'ok'/, 'ok has its own tone')
+  assert.match(renderer, /tone === 'bad'/, 'bad has its own tone')
+  assert.match(renderer, /tone === 'warn'/, 'warn has its own tone')
   assert.match(source, /jsx\(Badge, \{ size: 'xs', variant: 'muted', children: String\(block\.source \|\| 'builtin'\) \}\)/,
     'the card carries the block source badge')
 })
@@ -118,11 +119,14 @@ test('the section mounts between Folders and GitHub on the project page', () => 
 test('the section is text built through boardRest: no fetch, no other API path, no new import', () => {
   const section = body('DashboardSection')
   const card = body('DashboardBlockCard')
+  const renderer = body('DashboardBlockBody')
 
   assert.doesNotMatch(section, /(?:^|[^.\w])fetch\(/, 'the section never fetches for itself')
   assert.doesNotMatch(card, /(?:^|[^.\w])fetch\(/, 'the card never fetches for itself')
+  assert.doesNotMatch(renderer, /(?:^|[^.\w])fetch\(/, 'the block renderers never fetch for themselves')
   assert.doesNotMatch(section, /\/api\//, 'no direct gateway API path')
   assert.doesNotMatch(card, /\/api\//, 'no direct gateway API path')
+  assert.doesNotMatch(renderer, /\/api\//, 'no direct gateway API path')
 
   const specifiers = [...source.matchAll(/from '([^']+)'/g)].map(match => match[1])
   const allowed = new Set(['@hermes/plugin-sdk', 'react', 'react/jsx-runtime'])
@@ -130,6 +134,7 @@ test('the section is text built through boardRest: no fetch, no other API path, 
   for (const specifier of specifiers) assert.ok(allowed.has(specifier), `${specifier} is not allowed`)
   assert.doesNotMatch(section, /ConfirmDialog|DropdownMenuSeparator/, 'no component this build lacks')
   assert.doesNotMatch(card, /ConfirmDialog|DropdownMenuSeparator/, 'no component this build lacks')
+  assert.doesNotMatch(renderer, /ConfirmDialog|DropdownMenuSeparator/, 'no component this build lacks')
 })
 
 test('no hardcoded colour: every tone and panel uses theme tokens', () => {
@@ -146,4 +151,118 @@ test('no hardcoded colour: every tone and panel uses theme tokens', () => {
   assert.match(styles, /var\(--dt-destructive\)/, 'bad and errors use the destructive token')
   assert.match(styles, /var\(--ui-text-secondary\)/, 'neutral uses a text token')
   assert.match(styles, /var\(--ui-bg-elevated\)/, 'the panel sits on the elevated background token')
+})
+
+test('every block kind has its own branch and an unknown kind falls back to text', () => {
+  const renderer = body('DashboardBlockBody')
+
+  assert.match(source, /const DASH_KINDS = \['metrics', 'table', 'list', 'text', 'markdown'\]/)
+  for (const kind of ['metrics', 'table', 'list', 'text', 'markdown']) {
+    assert.match(renderer, new RegExp(`which === '${kind}'`), `the ${kind} branch renders`)
+  }
+  assert.match(renderer, /DASH_KINDS\.indexOf\(kind\) >= 0/, 'only a declared kind takes a typed branch')
+  assert.match(renderer, /which === 'unknown'/, 'an unknown or missing kind has a fallback')
+  assert.match(renderer, /Unknown block kind:/, 'the fallback says what the kind was')
+  const fallback = renderer.slice(renderer.indexOf("which === 'unknown'"), renderer.indexOf("which === 'metrics'"))
+
+  assert.match(fallback, /style: S\.dashText,[\s\S]*Unknown block kind/, 'the fallback draws as text')
+})
+
+test('table draws headers and rows, clamps to 8 columns and 200 rows, says No rows', () => {
+  const renderer = body('DashboardBlockBody')
+  const table = renderer.slice(renderer.indexOf("which === 'table'"), renderer.indexOf("which === 'list'"))
+
+  assert.match(source, /const DASH_TABLE_COLUMNS = 8/, 'at most 8 columns')
+  assert.match(source, /const DASH_TABLE_ROWS = 200/, 'at most 200 rows')
+  assert.match(table, /Array\.isArray\(data\.columns\)/, 'columns come from data.columns')
+  assert.match(table, /columns\.slice\(0, DASH_TABLE_COLUMNS\)/, 'extra columns are dropped')
+  assert.match(table, /Array\.isArray\(data\.rows\)/, 'rows come from data.rows')
+  assert.match(table, /allRows\.slice\(0, DASH_TABLE_ROWS\)/, 'rows are capped at 200')
+  assert.match(table, /const hidden = allRows\.length - rows\.length/, 'the dropped row count is kept')
+  assert.match(table, /jsx\('thead'/, 'a header row')
+  assert.match(table, /jsx\('tbody'/, 'a body')
+  assert.match(table, /S\.dashTableHead/, 'headers use the table head style')
+  assert.match(table, /S\.dashTableCell/, 'cells use the table cell style')
+  assert.match(table, /S\.dashTableMore/, 'the truncation note has its own style')
+  assert.match(table, /`…\$\{hidden\} more`/, 'the note counts dropped rows as …N more')
+  assert.match(table, /data\.empty\) \|\| 'No rows'/, 'an empty table falls back to data.empty or No rows')
+  assert.match(table, /hidden > 0/, 'the note is shown only when rows were dropped')
+})
+
+test('list draws text with hint and tone; text keeps line breaks; markdown uses MessageTextContent', () => {
+  const renderer = body('DashboardBlockBody')
+  const list = renderer.slice(renderer.indexOf("which === 'list'"), renderer.indexOf("which === 'text'"))
+  const text = renderer.slice(renderer.indexOf("which === 'text'"), renderer.indexOf("const markdown"))
+  const markdown = renderer.slice(renderer.indexOf('const markdown'))
+  const styles = dashStyles()
+
+  assert.match(source, /const DASH_LIST_ITEMS = 50/, 'at most 50 list items')
+  assert.match(list, /items\.slice\(0, DASH_LIST_ITEMS\)/, 'list items are capped')
+  assert.match(list, /jsx\('ul'/, 'a list is a ul')
+  assert.match(list, /jsxs\(\s*'li'/, 'each point is an li')
+  assert.match(list, /typeof item === 'object' \? item : \{ text: item \}/, 'a bare string becomes a text item')
+  assert.match(list, /S\.dashListText/, 'item text uses its style')
+  assert.match(list, /S\.dashListHint/, 'hints use their style')
+  assert.match(list, /entry\.text/, 'text comes from the item')
+  assert.match(list, /entry\.hint/, 'hint is optional')
+  assert.match(list, /toneStyle\(entry\.tone\)/, 'the item tone drives its colour')
+
+  assert.match(text, /typeof data\.text === 'string'/, 'text comes from data.text')
+  assert.match(text, /S\.dashText/, 'text uses its own style')
+  assert.match(styles, /dashText: \{[^}]*whiteSpace: 'pre-wrap'/, 'text preserves line breaks')
+
+  assert.match(markdown, /typeof data\.markdown === 'string'/, 'markdown comes from data.markdown')
+  assert.match(markdown, /S\.dashMarkdown/, 'markdown uses its own wrapper style')
+  assert.match(markdown, /jsx\(MessageTextContent, \{ media: false, text: markdown \}\)/,
+    'markdown renders through MessageTextContent')
+  assert.match(markdown, /: jsx\('div', \{ style: S\.dashText, children: markdown \}\)/,
+    'the preformatted fallback stays when MessageTextContent is absent')
+  assert.match(source, /^\s*MessageTextContent,$/m, 'MessageTextContent is already imported from the SDK')
+})
+
+test('the card heads the block with title and source, shows the error, hides missing', () => {
+  const card = body('DashboardBlockCard')
+
+  assert.match(card, /block\.title \|\| block\.id \|\| 'Block'/, 'the card title is the block title')
+  assert.match(card, /block\.source \|\| 'builtin'/, 'the source badge defaults to builtin')
+  assert.match(card, /status === 'missing' && !block\.result/, 'a missing block without a result is skipped')
+  assert.match(card, /return null/, 'that block draws nothing')
+  assert.match(card, /status === 'error'/, 'an error status is called out')
+  assert.match(card, /role: 'alert'/, 'the error is announced')
+  assert.match(card, /style: S\.dashError/, 'the error uses the error style')
+  assert.match(card, /block\.error/, 'the error text is the block error')
+  assert.match(card, /jsx\(DashboardBlockBody, \{/, 'the body is delegated to DashboardBlockBody')
+  assert.match(card, /kind: block\.kind \|\| \(block\.result && block\.result\.kind\) \|\| 'metrics'/,
+    'the envelope kind is the fallback, metrics the default')
+})
+
+test('the table, list, text and markdown styles exist and use theme tokens only', () => {
+  const styles = dashStyles()
+  const added = styles.slice(styles.indexOf('  dashEmpty:'), styles.indexOf('  // The GitHub surface'))
+
+  for (const key of [
+    'dashEmpty:',
+    'dashTableWrap:',
+    'dashTable:',
+    'dashTableHead:',
+    'dashTableCell:',
+    'dashTableMore:',
+    'dashList:',
+    'dashListItem:',
+    'dashListText:',
+    'dashListHint:',
+    'dashText:',
+    'dashMarkdown:'
+  ]) {
+    assert.ok(added.includes(`  ${key}`), `${key} style missing from the dashboard styles`)
+  }
+
+  assert.doesNotMatch(added, /#[0-9a-fA-F]{3,8}\b/, 'no hex colour in the new dashboard styles')
+  assert.doesNotMatch(added, /rgb\(|rgba\(|hsl\(|hsla\(/, 'no raw colour function in the new dashboard styles')
+  assert.match(added, /dashTableHead: \{[\s\S]*?var\(--ui-text-quaternary\)/, 'table heads use a text token')
+  assert.match(added, /dashTableCell: \{[\s\S]*?var\(--ui-stroke-secondary\)/, 'table cells use a stroke token')
+  assert.match(added, /dashListText: \{[^}]*var\(--ui-text-secondary\)/, 'list text uses a text token')
+  assert.match(added, /dashListHint: \{[^}]*var\(--ui-text-quaternary\)/, 'list hints use a text token')
+  assert.match(added, /dashText: \{[^}]*var\(--ui-text-secondary\)/, 'text uses a text token')
+  assert.match(added, /dashMarkdown: \{[^}]*var\(--ui-text-secondary\)/, 'markdown uses a text token')
 })

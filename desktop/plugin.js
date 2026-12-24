@@ -3039,6 +3039,32 @@ const S = {
   dashToneBad: { color: 'var(--dt-destructive)' },
   dashToneNeutral: { color: 'var(--ui-text-secondary)' },
   dashError: { fontSize: '0.75rem', lineHeight: 1.45, color: 'var(--dt-destructive)' },
+  dashEmpty: { fontSize: '0.75rem', color: 'var(--ui-text-quaternary)' },
+  // Table, list, text and markdown bodies: quiet type over the same panel, no fills.
+  // Every colour is a theme token so both themes follow the app.
+  dashTableWrap: { display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0, overflowX: 'auto' },
+  dashTable: { width: '100%', borderCollapse: 'collapse', fontSize: '0.75rem', color: 'var(--ui-text-secondary)' },
+  dashTableHead: {
+    textAlign: 'left',
+    fontWeight: 500,
+    fontSize: '0.6875rem',
+    color: 'var(--ui-text-quaternary)',
+    padding: '4px 10px 4px 0',
+    borderBottom: '1px solid color-mix(in srgb, var(--ui-stroke-secondary) 70%, transparent)',
+    whiteSpace: 'nowrap'
+  },
+  dashTableCell: {
+    padding: '4px 10px 4px 0',
+    borderBottom: '1px solid color-mix(in srgb, var(--ui-stroke-secondary) 28%, transparent)',
+    verticalAlign: 'top'
+  },
+  dashTableMore: { fontSize: '0.6875rem', color: 'var(--ui-text-quaternary)' },
+  dashList: { display: 'flex', flexDirection: 'column', gap: 4, margin: 0, padding: 0, listStyle: 'none', minWidth: 0 },
+  dashListItem: { display: 'flex', alignItems: 'baseline', gap: 8, minWidth: 0 },
+  dashListText: { fontSize: '0.75rem', color: 'var(--ui-text-secondary)', minWidth: 0 },
+  dashListHint: { fontSize: '0.6875rem', color: 'var(--ui-text-quaternary)' },
+  dashText: { fontSize: '0.75rem', lineHeight: 1.5, color: 'var(--ui-text-secondary)', whiteSpace: 'pre-wrap', minWidth: 0 },
+  dashMarkdown: { fontSize: '0.75rem', lineHeight: 1.5, color: 'var(--ui-text-secondary)', minWidth: 0 },
   // The GitHub surface: one accent at most per row, separators between rows and
   // nothing else. Everything here is small type over tabular numerals.
   ghHead: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 },
@@ -11095,13 +11121,16 @@ function ProjectFoldersPanel({ project, projectId }) {
   })
 }
 
-function DashboardBlockCard({ block }) {
-  const items = useMemo(() => {
-    const data = block && block.result && block.result.data
-    const list = data && Array.isArray(data.items) ? data.items : []
+// What a dashboard block body can draw. `kind` comes from the block and `data`
+// from its result envelope (docs/dashboard-spec.md §3). An unknown or broken
+// kind falls back to a text note, so one bad block never breaks the section.
+const DASH_TABLE_COLUMNS = 8
+const DASH_TABLE_ROWS = 200
+const DASH_LIST_ITEMS = 50
+const DASH_KINDS = ['metrics', 'table', 'list', 'text', 'markdown']
 
-    return list.filter(item => item && typeof item === 'object')
-  }, [block])
+function DashboardBlockBody({ kind, data }) {
+  const which = DASH_KINDS.indexOf(kind) >= 0 ? kind : 'unknown'
   const toneStyle = tone =>
     tone === 'ok'
       ? S.dashToneOk
@@ -11110,6 +11139,163 @@ function DashboardBlockCard({ block }) {
         : tone === 'warn'
           ? S.dashToneWarn
           : S.dashToneNeutral
+
+  if (which === 'unknown') {
+    return jsx('div', {
+      style: S.dashText,
+      children: `Unknown block kind: ${kind == null || kind === '' ? '(none)' : String(kind)}`
+    })
+  }
+
+  if (which === 'metrics') {
+    const items = data && Array.isArray(data.items) ? data.items.filter(item => item && typeof item === 'object') : []
+
+    if (!items.length) return jsx('div', { style: S.dashEmpty, children: 'No metrics' })
+
+    return jsx('div', {
+      style: S.dashMetrics,
+      children: items.map((item, index) =>
+        jsxs(
+          'div',
+          {
+            style: S.dashMetric,
+            children: [
+              jsx('span', { style: S.dashMetricLabel, children: String(item.label || '') }),
+              jsx('span', {
+                style: { ...S.dashMetricValue, ...toneStyle(item.tone) },
+                children: item.value == null ? '' : String(item.value)
+              }),
+              item.hint ? jsx('span', { style: S.dashMetricHint, children: String(item.hint) }) : null
+            ]
+          },
+          `${index}`
+        )
+      )
+    })
+  }
+
+  if (which === 'table') {
+    const columns = data && Array.isArray(data.columns) ? data.columns.slice(0, DASH_TABLE_COLUMNS) : []
+    const allRows = data && Array.isArray(data.rows) ? data.rows.filter(row => Array.isArray(row)) : []
+    const rows = allRows.slice(0, DASH_TABLE_ROWS)
+    const hidden = allRows.length - rows.length
+
+    if (!rows.length) {
+      return jsx('div', {
+        style: S.dashEmpty,
+        children: String((data && data.empty) || 'No rows')
+      })
+    }
+
+    return jsxs('div', {
+      style: S.dashTableWrap,
+      children: [
+        jsxs('table', {
+          style: S.dashTable,
+          children: [
+            columns.length
+              ? jsx('thead', {
+                  children: jsx('tr', {
+                    children: columns.map((column, index) =>
+                      jsx('th', { style: S.dashTableHead, children: String(column == null ? '' : column) }, `${index}`)
+                    )
+                  })
+                })
+              : null,
+            jsx('tbody', {
+              children: rows.map((row, rowIndex) =>
+                jsx(
+                  'tr',
+                  {
+                    children: row
+                      .slice(0, columns.length || DASH_TABLE_COLUMNS)
+                      .map((cell, cellIndex) =>
+                        jsx('td', { style: S.dashTableCell, children: cell == null ? '' : String(cell) }, `${cellIndex}`)
+                      )
+                  },
+                  `${rowIndex}`
+                )
+              )
+            })
+          ]
+        }),
+        hidden > 0
+          ? jsx('div', { style: S.dashTableMore, children: `…${hidden} more` })
+          : null
+      ]
+    })
+  }
+
+  if (which === 'list') {
+    const items = data && Array.isArray(data.items) ? data.items.slice(0, DASH_LIST_ITEMS) : []
+
+    if (!items.length) {
+      return jsx('div', {
+        style: S.dashEmpty,
+        children: String((data && data.empty) || 'No items')
+      })
+    }
+
+    return jsx('ul', {
+      style: S.dashList,
+      children: items.map((item, index) => {
+        const entry = item && typeof item === 'object' ? item : { text: item }
+
+        return jsxs(
+          'li',
+          {
+            style: S.dashListItem,
+            children: [
+              jsx('span', {
+                style: { ...S.dashListText, ...toneStyle(entry.tone) },
+                children: String(entry.text == null ? '' : entry.text)
+              }),
+              entry.hint ? jsx('span', { style: S.dashListHint, children: String(entry.hint) }) : null
+            ]
+          },
+          `${index}`
+        )
+      })
+    })
+  }
+
+  if (which === 'text') {
+    const text = data && typeof data.text === 'string' ? data.text : ''
+
+    if (!text) return jsx('div', { style: S.dashEmpty, children: String((data && data.empty) || 'No text') })
+
+    return jsx('div', { style: S.dashText, children: text })
+  }
+
+  if (which === 'markdown') {
+    const markdown = data && typeof data.markdown === 'string' ? data.markdown : ''
+
+    if (!markdown) return jsx('div', { style: S.dashEmpty, children: String((data && data.empty) || 'No content') })
+
+    return jsx('div', {
+      style: S.dashMarkdown,
+      children: MessageTextContent
+        ? jsx(MessageTextContent, { media: false, text: markdown })
+        : jsx('div', { style: S.dashText, children: markdown })
+    })
+  }
+
+  return null
+}
+
+function DashboardBlockCard({ block }) {
+  if (!block || typeof block !== 'object') return null
+
+  const status = block.status ? String(block.status) : ''
+  const data = block.result && block.result.data ? block.result.data : null
+
+  if (status === 'missing' && !block.result) return null
+
+  const errorText = block.error
+    ? String(block.error)
+    : status === 'error'
+      ? 'The block failed to build.'
+      : ''
 
   return jsxs('div', {
     style: S.dashCard,
@@ -11121,29 +11307,13 @@ function DashboardBlockCard({ block }) {
           jsx(Badge, { size: 'xs', variant: 'muted', children: String(block.source || 'builtin') })
         ]
       }),
-      items.length
-        ? jsx('div', {
-            style: S.dashMetrics,
-            children: items.map((item, index) =>
-              jsxs(
-                'div',
-                {
-                  style: S.dashMetric,
-                  children: [
-                    jsx('span', { style: S.dashMetricLabel, children: String(item.label || '') }),
-                    jsx('span', {
-                      style: { ...S.dashMetricValue, ...toneStyle(item.tone) },
-                      children: item.value == null ? '' : String(item.value)
-                    }),
-                    item.hint ? jsx('span', { style: S.dashMetricHint, children: String(item.hint) }) : null
-                  ]
-                },
-                `${block.id || 'block'}-${index}`
-              )
-            )
+      data
+        ? jsx(DashboardBlockBody, {
+            data,
+            kind: block.kind || (block.result && block.result.kind) || 'metrics'
           })
         : null,
-      block.error ? jsx('div', { role: 'alert', style: S.dashError, children: String(block.error) }) : null
+      errorText ? jsx('div', { role: 'alert', style: S.dashError, children: errorText }) : null
     ]
   })
 }
