@@ -33,6 +33,7 @@ _sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
 
 import _bootstrap  # noqa: E402,F401  finds the Hermes tree and a sandbox home
 
+import asyncio
 import importlib.util
 import json
 import os
@@ -627,6 +628,321 @@ def main() -> int:
           and isinstance(cache_manifest.get("manifest", {}).get("mtime"), (int, float))
           and cache_manifest.get("blocks", {}).get("hello", {}).get("status") == "missing",
           cache_manifest.get("manifest"))
+
+    # --- IMP-103: envelope, runner, refresh --------------------------------
+    section("parse_envelope: forms, log lines, limits, failures")
+    metrics_env = {
+        "v": 1, "title": "Gates", "kind": "metrics",
+        "data": {"items": [{"label": "verify", "value": "EXIT=0", "tone": "ok",
+                            "hint": "507 passed"}]},
+        "updated_at": "2026-12-24T13:54:00+03:00",
+        "source_url": "artifacts/audit/report.html",
+    }
+    parsed_env = dashboard.parse_envelope(json.dumps(metrics_env))
+    check("a valid metrics envelope parses with result ok",
+          parsed_env.get("ok") is True and parsed_env["envelope"]["kind"] == "metrics"
+          and parsed_env["envelope"]["data"]["items"][0]["label"] == "verify"
+          and parsed_env["envelope"]["source_url"] == "artifacts/audit/report.html",
+          parsed_env)
+    logged = "starting verify\nsecond log line\n" + json.dumps(metrics_env) + "\n"
+    parsed_logged = dashboard.parse_envelope(logged)
+    check("log lines before the envelope are ignored",
+          parsed_logged.get("ok") is True
+          and parsed_logged["envelope"]["kind"] == "metrics", parsed_logged.get("error"))
+    for kind_data in (
+        {"v": 1, "kind": "table",
+         "data": {"columns": ["a", "b"], "rows": [["1", "2"]], "empty": "none"}},
+        {"v": 1, "kind": "list", "data": {"items": ["one", {"text": "two", "tone": "warn"}]}},
+        {"v": 1, "kind": "text", "data": {"text": "hello"}},
+        {"v": 1, "kind": "markdown", "data": {"markdown": "# hello"}},
+    ):
+        parsed_kind = dashboard.parse_envelope(json.dumps(kind_data))
+        check(f"a valid {kind_data['kind']} envelope parses",
+              parsed_kind.get("ok") is True, parsed_kind.get("error"))
+
+    bad_cases = [
+        ("garbage stdout", "not json at all"),
+        ("empty stdout", "   "),
+        ("v not 1", json.dumps({**metrics_env, "v": 2})),
+        ("unknown kind", json.dumps({"v": 1, "kind": "chart", "data": {}})),
+        ("missing data", json.dumps({"v": 1, "kind": "text"})),
+        ("title over 80", json.dumps({**metrics_env, "title": "x" * 81})),
+        ("metrics over 24 items", json.dumps({"v": 1, "kind": "metrics", "data": {
+            "items": [{"label": str(i), "value": "1"} for i in range(25)]}})),
+        ("bad tone", json.dumps({"v": 1, "kind": "metrics", "data": {
+            "items": [{"label": "a", "value": "1", "tone": "great"}]}})),
+        ("table over 8 columns", json.dumps({"v": 1, "kind": "table", "data": {
+            "columns": [str(i) for i in range(9)], "rows": []}})),
+        ("table over 200 rows", json.dumps({"v": 1, "kind": "table", "data": {
+            "columns": ["a"], "rows": [["x"]] * 201}})),
+        ("list over 50 items", json.dumps({"v": 1, "kind": "list", "data": {
+            "items": ["x"] * 51}})),
+        ("text over 16 KiB", json.dumps({"v": 1, "kind": "text", "data": {
+            "text": "x" * (16 * 1024 + 1)}})),
+        ("markdown over 32 KiB", json.dumps({"v": 1, "kind": "markdown", "data": {
+            "markdown": "x" * (32 * 1024 + 1)}})),
+        ("source_url escaping", json.dumps({**metrics_env, "source_url": "../secret"})),
+        ("source_url absolute", json.dumps({**metrics_env, "source_url": "/etc/passwd"})),
+    ]
+    for name, text in bad_cases:
+        parsed_bad = dashboard.parse_envelope(text)
+        check(f"envelope rejects {name}",
+              parsed_bad.get("ok") is False and parsed_bad.get("code") == "bad_envelope"
+              and isinstance(parsed_bad.get("error"), str), parsed_bad.get("error"))
+
+    section("resolve_command and run_block with scratch scripts")
+    sproj = SCRATCH / "sproj"
+    (sproj / "scripts").mkdir(parents=True)
+    (sproj / ".hermes").mkdir(parents=True)
+    scripts = sproj / "scripts"
+    ok_count = SCRATCH / "ok.count"
+    fail_count = SCRATCH / "fail.count"
+    ok_fail_flag = SCRATCH / "ok.fail"
+
+    def write_script(name: str, body: str) -> Path:
+        path = scripts / name
+        path.write_text(body, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    ok_payload = json.dumps(metrics_env)
+    write_script("ok.sh", (
+        "#!/bin/sh\n"
+        f"echo x >> {ok_count}\n"
+        f"if [ -f {ok_fail_flag} ]; then echo 'deliberate failure' >&2; exit 1; fi\n"
+        f"printf '%s\\n' '{ok_payload}'\n"))
+    write_script("fail.sh", (
+        "#!/bin/sh\n"
+        f"echo x >> {fail_count}\n"
+        "i=0\n"
+        "while [ $i -lt 20 ]; do echo 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' >&2; "
+        "i=$((i+1)); done\n"
+        "echo 'TAILMARK boom' >&2\n"
+        "exit 3\n"))
+    write_script("slow.sh", "#!/bin/sh\nsleep 5\necho '{\"v\":1,\"kind\":\"text\",\"data\":{\"text\":\"late\"}}'\n")
+    write_script("garbage.sh", "#!/bin/sh\necho 'this is not json'\n")
+    write_script("log.sh", (
+        "#!/bin/sh\n"
+        "echo 'log one'\n"
+        "echo 'log two'\n"
+        f"printf '%s\\n' '{ok_payload}'\n"))
+    write_script("big.sh", (
+        "#!/bin/sh\n"
+        "dd if=/dev/zero bs=1024 count=300 2>/dev/null | tr '\\000' 'x'\n"))
+    (sproj / "scripts" / "outside-link.sh").symlink_to(outside_file)
+    outside_script = outside / "outside.sh"
+    outside_script.write_text(f"#!/bin/sh\ntouch {SCRATCH / 'outside-ran'}\n", encoding="utf-8")
+    outside_script.chmod(0o755)
+    (sproj / "scripts" / "escape-link.sh").symlink_to(outside_script)
+
+    resolved_ok = dashboard.resolve_command(str(sproj), ["scripts/ok.sh", "--flag"])
+    check("resolve_command resolves a relative script inside the project",
+          resolved_ok.get("ok") is True
+          and resolved_ok["argv"][0] == str((scripts / "ok.sh").resolve())
+          and resolved_ok["argv"][1:] == ["--flag"], resolved_ok)
+    for name, argv in (
+        ("absolute path", [str(scripts / "ok.sh")]),
+        ("parent escape", ["../outside.sh"]),
+        ("empty argv", []),
+        ("non-string arg", ["scripts/ok.sh", 5]),
+        ("symlink escaping", ["scripts/escape-link.sh"]),
+    ):
+        refused = dashboard.resolve_command(str(sproj), argv)
+        check(f"resolve_command refuses {name}",
+              refused.get("ok") is False and refused.get("code") == "bad_path", refused)
+
+    ok_run = asyncio.run(dashboard.run_block({"command": ["scripts/ok.sh"]}, str(sproj), 5))
+    check("run_block runs a script and returns an ok envelope",
+          ok_run.get("status") == "ok" and ok_run.get("exit_code") == 0
+          and ok_run["result"]["kind"] == "metrics"
+          and isinstance(ok_run.get("duration_ms"), int), ok_run)
+    fail_run = asyncio.run(dashboard.run_block({"command": ["scripts/fail.sh"]}, str(sproj), 5))
+    fail_tail = str(fail_run.get("error") or "").split(": ", 1)[-1]
+    check("a non-zero exit is script_failed with a stderr tail of at most 500 chars",
+          fail_run.get("status") == "error" and fail_run.get("code") == "script_failed"
+          and fail_run.get("exit_code") == 3 and "TAILMARK" in str(fail_run.get("error"))
+          and len(fail_tail) <= 500, (fail_run.get("code"), len(fail_tail)))
+    timeout_started = time.monotonic()
+    slow_run = asyncio.run(dashboard.run_block({"command": ["scripts/slow.sh"]}, str(sproj), 1))
+    timeout_took = time.monotonic() - timeout_started
+    check("a timeout is killed and reported as timeout",
+          slow_run.get("status") == "error" and slow_run.get("code") == "timeout"
+          and timeout_took < 4.0, (slow_run.get("code"), round(timeout_took, 2)))
+    garbage_run = asyncio.run(dashboard.run_block({"command": ["scripts/garbage.sh"]}, str(sproj), 5))
+    check("garbage stdout is a bad_envelope error",
+          garbage_run.get("status") == "error" and garbage_run.get("code") == "bad_envelope"
+          and garbage_run.get("result") is None, garbage_run.get("error"))
+    log_run = asyncio.run(dashboard.run_block({"command": ["scripts/log.sh"]}, str(sproj), 5))
+    check("log lines before the envelope still yield an ok block",
+          log_run.get("status") == "ok" and log_run["result"]["kind"] == "metrics", log_run)
+    big_run = asyncio.run(dashboard.run_block({"command": ["scripts/big.sh"]}, str(sproj), 5))
+    check("stdout over 256 KiB is truncated and an envelope error",
+          big_run.get("status") == "error" and big_run.get("code") == "bad_envelope"
+          and "256" in str(big_run.get("error")), big_run.get("error"))
+    escape_run = asyncio.run(dashboard.run_block(
+        {"command": ["scripts/escape-link.sh"]}, str(sproj), 5))
+    check("a symlinked script path outside the project is bad_path and never runs",
+          escape_run.get("status") == "error" and escape_run.get("code") == "bad_path"
+          and not (SCRATCH / "outside-ran").exists(), escape_run.get("error"))
+    check("the timeout cap is 120 and the default is 30",
+          dashboard._bounded_timeout(500) == 120 and dashboard._bounded_timeout(None) == 30)
+
+    # --- refresh route with block_id ---------------------------------------
+    section("POST /dashboard/refresh: block_id, all blocks, errors, runs[]")
+    (sproj / ".hermes" / "dashboard.toml").write_text(
+        'version = 1\n'
+        '[refresh]\n'
+        'timeout = 20\n\n'
+        '[[blocks]]\n'
+        'id = "ok"\n'
+        'title = "OK"\n'
+        'kind = "metrics"\n'
+        'source = "script"\n'
+        'command = ["scripts/ok.sh", "--status"]\n'
+        'priority = 10\n\n'
+        '[[blocks]]\n'
+        'id = "fail"\n'
+        'title = "Fail"\n'
+        'kind = "text"\n'
+        'source = "script"\n'
+        'command = ["scripts/fail.sh"]\n'
+        'priority = 20\n\n'
+        '[[blocks]]\n'
+        'id = "junk"\n'
+        'title = "Junk"\n'
+        'kind = "text"\n'
+        'source = "script"\n'
+        'command = ["scripts/garbage.sh"]\n'
+        'priority = 30\n\n'
+        '[[blocks]]\n'
+        'id = "big"\n'
+        'title = "Big"\n'
+        'kind = "text"\n'
+        'source = "script"\n'
+        'command = ["scripts/big.sh"]\n'
+        'priority = 40\n\n'
+        '[[blocks]]\n'
+        'id = "slow"\n'
+        'title = "Slow"\n'
+        'kind = "text"\n'
+        'source = "script"\n'
+        'command = ["scripts/slow.sh"]\n'
+        'priority = 45\n'
+        'timeout = 1\n\n'
+        '[[blocks]]\n'
+        'id = "note"\n'
+        'kind = "markdown"\n'
+        'source = "skill"\n'
+        'skill = "project-dashboard"\n'
+        'priority = 50\n',
+        encoding="utf-8")
+    store.set_projects([{"id": "p_scripts", "label": "Scripts", "paths": [str(sproj)]}])
+    for counter in (ok_count, fail_count):
+        if counter.exists():
+            counter.unlink()
+
+    response = client.post("/dashboard/refresh", json={"project_id": "p_scripts", "block_id": "ok"})
+    one_body = response.json()
+    print(f"  refresh ok: {json.dumps(one_body, ensure_ascii=False)}")
+    one_blocks = {block["id"]: block for block in one_body.get("blocks", [])}
+    check("refresh with block_id runs only that block",
+          response.status_code == 200 and one_body.get("ok") is True
+          and one_body.get("ran") == ["ok"] and one_body.get("errors") == {}
+          and one_blocks.get("ok", {}).get("status") == "ok"
+          and one_blocks.get("ok", {}).get("result", {}).get("kind") == "metrics"
+          and one_blocks.get("fail", {}).get("status") == "missing",
+          one_body.get("ran"))
+    check("only the selected script executed",
+          ok_count.exists() and ok_count.read_text().count("x") == 1
+          and not fail_count.exists())
+
+    marker_body = SCRATCH / "body-command-ran"
+    response = client.post("/dashboard/refresh", json={
+        "project_id": "p_scripts", "block_id": "ok",
+        "command": ["touch", str(marker_body)]})
+    check("a command in the refresh body is ignored",
+          response.json().get("ok") is True and not marker_body.exists()
+          and ok_count.read_text().count("x") == 2, response.json().get("ran"))
+
+    all_started = time.monotonic()
+    response = client.post("/dashboard/refresh", json={"project_id": "p_scripts"})
+    all_body = response.json()
+    all_took = time.monotonic() - all_started
+    all_blocks = {block["id"]: block for block in all_body.get("blocks", [])}
+    check("refresh without block_id runs every declared script block in order",
+          response.status_code == 200 and all_body.get("ok") is True
+          and all_body.get("ran") == ["ok", "fail", "junk", "big", "slow"]
+          and sorted(all_body.get("errors", {})) == ["big", "fail", "junk", "slow"]
+          and all_took < 8.0, (all_body.get("ran"), round(all_took, 2)))
+    check("a failed block is status error with its stderr and does not stop neighbours",
+          all_blocks.get("fail", {}).get("status") == "error"
+          and "TAILMARK" in str(all_blocks.get("fail", {}).get("error"))
+          and all_blocks.get("ok", {}).get("status") == "ok"
+          and all_blocks.get("junk", {}).get("status") == "error"
+          and all_blocks.get("big", {}).get("status") == "error"
+          and all_blocks.get("slow", {}).get("status") == "error"
+          and "timed out" in str(all_blocks.get("slow", {}).get("error")),
+          all_blocks.get("fail", {}).get("error"))
+    check("skill blocks are not run and stay missing",
+          all_blocks.get("note", {}).get("status") == "missing"
+          and "note" not in all_body.get("ran", []), all_blocks.get("note"))
+
+    ok_fail_flag.write_text("fail next\n", encoding="utf-8")
+    response = client.post("/dashboard/refresh", json={"project_id": "p_scripts", "block_id": "ok"})
+    errored = response.json()
+    errored_blocks = {block["id"]: block for block in errored.get("blocks", [])}
+    ok_failed_block = errored_blocks.get("ok", {})
+    check("an error keeps the previous ok result beside the error",
+          errored.get("ok") is True and "ok" in errored.get("errors", {})
+          and ok_failed_block.get("status") == "error"
+          and "deliberate failure" in str(ok_failed_block.get("error"))
+          and ok_failed_block.get("result", {}).get("kind") == "metrics"
+          and ok_failed_block.get("result", {}).get("data", {}).get("items", [{}])[0].get("label")
+          == "verify", ok_failed_block)
+    ok_fail_flag.unlink()
+
+    cached_scripts = dashboard.load_cache("p_scripts") or {}
+    check("the cache keeps runs and input_hash beside the blocks",
+          isinstance(cached_scripts.get("runs"), list) and cached_scripts["runs"]
+          and cached_scripts.get("blocks", {}).get("ok", {}).get("input_hash"),
+          cached_scripts.get("runs", [])[-2:])
+
+    seeded = dashboard.load_cache("p_scripts") or {}
+    seeded["runs"] = [{"id": "old", "at": "2026-12-24T00:00:00+03:00",
+                       "duration_ms": 1, "exit_code": 0} for _ in range(60)]
+    dashboard.save_cache("p_scripts", seeded)
+    client.post("/dashboard/refresh", json={"project_id": "p_scripts", "block_id": "ok"})
+    trimmed = dashboard.load_cache("p_scripts") or {}
+    check("runs[] in the cache is truncated to 50 entries",
+          len(trimmed.get("runs", [])) == 50
+          and trimmed["runs"][-1].get("id") == "ok"
+          and trimmed["runs"][-1].get("exit_code") == 0, len(trimmed.get("runs", [])))
+
+    response = client.post("/dashboard/refresh", json={"project_id": "p_scripts", "block_id": "nope"})
+    check("an unknown block_id is unknown_block with HTTP 200",
+          response.status_code == 200 and response.json().get("ok") is False
+          and response.json().get("code") == "unknown_block", response.json().get("code"))
+    response = client.post("/dashboard/refresh", json={"project_id": "p_scripts", "block_id": "note"})
+    check("a non-script block_id is refused as unknown_block",
+          response.status_code == 200 and response.json().get("code") == "unknown_block",
+          response.json().get("code"))
+    response = client.post("/dashboard/refresh", json={
+        "project_id": "p_scripts", "block_id": "../escape"})
+    check("a malformed block_id is unknown_block",
+          response.status_code == 200 and response.json().get("code") == "unknown_block",
+          response.json().get("code"))
+    response = client.post("/dashboard/refresh", json={"project_id": "p_badmanifest"})
+    check("refreshing a broken manifest is bad_manifest with HTTP 200",
+          response.status_code == 200 and response.json().get("ok") is False
+          and response.json().get("code") == "bad_manifest", response.json().get("code"))
+
+    response = client.get("/dashboard", params={"project_id": "p_scripts"})
+    final_blocks = {block["id"]: block for block in response.json().get("blocks", [])}
+    check("GET /dashboard serves the cached ok result after refresh",
+          response.json().get("ok") is True
+          and final_blocks.get("ok", {}).get("status") == "ok"
+          and final_blocks.get("ok", {}).get("result", {}).get("kind") == "metrics",
+          final_blocks.get("ok", {}).get("status"))
 
     print(f"\n{len(FAILURES)} failure(s) in {time.monotonic() - started:.1f}s")
     if FAILURES:

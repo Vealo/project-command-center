@@ -18,7 +18,9 @@ never touched.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import importlib.util
 import json
 import logging
 import os
@@ -57,6 +59,22 @@ DEFAULT_TIMEOUT = 30
 MAX_TIMEOUT = 120
 SOURCE_RANK = {"skill": 1, "builtin": 2, "script": 3}
 _BLOCK_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+
+MAX_STDOUT_BYTES = 256 * 1024
+MAX_STDERR_BYTES = 64 * 1024
+MAX_ENVELOPE_BYTES = 256 * 1024
+MAX_TITLE_CHARS = 80
+MAX_METRIC_ITEMS = 24
+MAX_TABLE_COLUMNS = 8
+MAX_TABLE_ROWS = 200
+MAX_LIST_ITEMS = 50
+MAX_TEXT_BYTES = 16 * 1024
+MAX_MARKDOWN_BYTES = 32 * 1024
+MAX_RUNS = 50
+ENVELOPE_KINDS = ("metrics", "table", "list", "text", "markdown")
+ENVELOPE_TONES = ("ok", "warn", "bad", "neutral")
+ENVELOPE_CHILD_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP",
+                      "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME")
 
 # A project id names one cache file, so it is kept to the shape the Desktop syncs (``p_...``): no
 # separators, no leading dot, no traversal. Anything else is refused before it reaches a path.
@@ -523,6 +541,489 @@ def _manifest_summary(manifest: dict[str, Any]) -> dict[str, Any]:
         summary["code"] = "bad_manifest"
         summary["error"] = manifest.get("error")
     return summary
+
+
+# --- Script blocks and envelope ---------------------------------------------
+
+_HANDOFF_MODULE: Any = None
+
+
+def _handoff() -> Any:
+    """``handoff.py`` from the plugin root, loaded lazily so its ``inside`` is the real one."""
+    global _HANDOFF_MODULE
+    if _HANDOFF_MODULE is None:
+        path = Path(__file__).with_name("handoff.py")
+        spec = importlib.util.spec_from_file_location("pcc_dashboard_handoff", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load {path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _HANDOFF_MODULE = module
+    return _HANDOFF_MODULE
+
+
+def _inside_folder(target: Path, folder: Path) -> bool:
+    try:
+        return bool(_handoff().inside(target, [folder]))
+    except Exception:
+        try:
+            root = Path(folder).expanduser().resolve()
+            resolved = Path(target).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            return False
+        return _inside_root(resolved, root)
+
+
+def resolve_command(folder: Any, argv: Any) -> dict[str, Any]:
+    """Resolve a manifest ``command`` argv: relative script path inside *folder*, no shell.
+
+    The first element must be a relative path that really resolves inside the project folder
+    (``..`` and symlinks are judged by ``handoff.inside``); anything else is ``bad_path`` and the
+    process is never started. The remaining elements are passed through as plain arguments.
+    """
+    if not isinstance(argv, (list, tuple)) or not argv:
+        return {"ok": False, "code": "bad_path", "error": "command must be a non-empty argv list"}
+    if any(not isinstance(part, str) or "\x00" in part for part in argv):
+        return {"ok": False, "code": "bad_path", "error": "command arguments must be plain strings"}
+    first = str(argv[0]).strip()
+    if not first:
+        return {"ok": False, "code": "bad_path", "error": "command path is empty"}
+    candidate = Path(first)
+    if candidate.is_absolute():
+        return {"ok": False, "code": "bad_path",
+                "error": f"command path {first!r} must be relative to the project folder"}
+    try:
+        root = Path(folder).expanduser().resolve(strict=True)
+        target = (root / candidate).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"ok": False, "code": "bad_path", "error": f"command path {first!r} cannot be resolved: {exc}"}
+    if not _inside_folder(target, root):
+        return {"ok": False, "code": "bad_path",
+                "error": f"command path {first!r} is outside the project folder"}
+    return {"ok": True, "argv": [str(target), *[str(part) for part in argv[1:]]]}
+
+
+def _child_env() -> dict[str, str]:
+    """A minimal allowlist env for a project script: no tokens or secrets leak in."""
+    return {key: os.environ[key] for key in ENVELOPE_CHILD_ENV if key in os.environ}
+
+
+def _bad_envelope(message: str) -> dict[str, Any]:
+    return {"ok": False, "code": "bad_envelope", "error": message}
+
+
+def _valid_tone(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and value in ENVELOPE_TONES)
+
+
+def _validate_envelope_data(kind: str, data: dict[str, Any]) -> Optional[str]:
+    if kind == "metrics":
+        items = data.get("items")
+        if not isinstance(items, list):
+            return "metrics data.items must be a list"
+        if len(items) > MAX_METRIC_ITEMS:
+            return f"metrics has more than {MAX_METRIC_ITEMS} items"
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                return f"metrics item {index} must be an object"
+            if not isinstance(item.get("label"), str) or not item["label"]:
+                return f"metrics item {index} needs a non-empty label"
+            if "value" not in item or isinstance(item["value"], (dict, list)) or item["value"] is None:
+                return f"metrics item {index} needs a value"
+            if not _valid_tone(item.get("tone")):
+                return f"metrics item {index} has an invalid tone"
+            if item.get("hint") is not None and not isinstance(item["hint"], str):
+                return f"metrics item {index} hint must be a string"
+        return None
+    if kind == "table":
+        columns = data.get("columns")
+        if (not isinstance(columns, list) or not columns
+                or any(not isinstance(column, str) for column in columns)):
+            return "table data.columns must be a list of strings"
+        if len(columns) > MAX_TABLE_COLUMNS:
+            return f"table has more than {MAX_TABLE_COLUMNS} columns"
+        rows = data.get("rows")
+        if not isinstance(rows, list):
+            return "table data.rows must be a list"
+        if len(rows) > MAX_TABLE_ROWS:
+            return f"table has more than {MAX_TABLE_ROWS} rows"
+        for index, row in enumerate(rows):
+            if not isinstance(row, list):
+                return f"table row {index} must be a list"
+            if len(row) > len(columns):
+                return f"table row {index} has more cells than columns"
+            if any(not isinstance(cell, str) for cell in row):
+                return f"table row {index} cells must be strings"
+        if data.get("empty") is not None and not isinstance(data["empty"], str):
+            return "table data.empty must be a string"
+        return None
+    if kind == "list":
+        items = data.get("items")
+        if not isinstance(items, list):
+            return "list data.items must be a list"
+        if len(items) > MAX_LIST_ITEMS:
+            return f"list has more than {MAX_LIST_ITEMS} items"
+        for index, item in enumerate(items):
+            if isinstance(item, str):
+                continue
+            if not isinstance(item, dict):
+                return f"list item {index} must be a string or an object"
+            if not isinstance(item.get("text"), str):
+                return f"list item {index} needs text"
+            if not _valid_tone(item.get("tone")):
+                return f"list item {index} has an invalid tone"
+            if item.get("hint") is not None and not isinstance(item["hint"], str):
+                return f"list item {index} hint must be a string"
+        return None
+    if kind == "text":
+        text = data.get("text")
+        if not isinstance(text, str):
+            return "text data.text must be a string"
+        if len(text.encode("utf-8")) > MAX_TEXT_BYTES:
+            return "text is larger than 16 KiB"
+        return None
+    if kind == "markdown":
+        markdown = data.get("markdown")
+        if not isinstance(markdown, str):
+            return "markdown data.markdown must be a string"
+        if len(markdown.encode("utf-8")) > MAX_MARKDOWN_BYTES:
+            return "markdown is larger than 32 KiB"
+        return None
+    return f"unknown envelope kind {kind!r}"
+
+
+def _valid_source_url(value: str) -> bool:
+    text = value.strip()
+    if not text or any(ch.isspace() for ch in text):
+        return False
+    if text.startswith("https://"):
+        return bool(text[len("https://"):].strip("/"))
+    if "://" in text or text.startswith("/") or text.startswith("\\"):
+        return False
+    parts = [part for part in text.replace("\\", "/").split("/") if part]
+    return ".." not in parts
+
+
+def parse_envelope(text: str) -> dict[str, Any]:
+    """Parse a block stdout into the §3 envelope, or a ``bad_envelope`` error.
+
+    The envelope is the whole stdout or its last non-empty JSON-object line; log lines before it
+    are ignored. ``v`` must be 1, ``kind`` one of the five, and ``data`` must match its kind's
+    shape and caps (items ≤ 24/50, columns ≤ 8, rows ≤ 200, text ≤ 16 KiB, markdown ≤ 32 KiB).
+    """
+    if not isinstance(text, str):
+        return _bad_envelope("stdout is not text")
+    raw = text.strip()
+    if not raw:
+        return _bad_envelope("stdout is empty")
+    if len(text.encode("utf-8")) > MAX_ENVELOPE_BYTES:
+        return _bad_envelope("envelope is larger than 256 KiB")
+    parsed: Optional[dict[str, Any]] = None
+    try:
+        whole = json.loads(raw)
+    except ValueError:
+        whole = None
+    if isinstance(whole, dict):
+        parsed = whole
+    else:
+        for line in reversed([item.strip() for item in raw.splitlines() if item.strip()]):
+            try:
+                candidate = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(candidate, dict):
+                parsed = candidate
+                break
+    if parsed is None:
+        return _bad_envelope("stdout is not a JSON envelope")
+    version = parsed.get("v")
+    if isinstance(version, bool) or version != 1:
+        return _bad_envelope("envelope v must be 1")
+    kind = parsed.get("kind")
+    if not isinstance(kind, str) or kind not in ENVELOPE_KINDS:
+        return _bad_envelope(f"unknown envelope kind {kind!r}")
+    title = parsed.get("title")
+    if title is not None:
+        if not isinstance(title, str):
+            return _bad_envelope("title must be a string")
+        if len(title) > MAX_TITLE_CHARS:
+            return _bad_envelope(f"title is longer than {MAX_TITLE_CHARS} characters")
+    data = parsed.get("data")
+    if not isinstance(data, dict):
+        return _bad_envelope("data must be an object")
+    error = _validate_envelope_data(kind, data)
+    if error:
+        return _bad_envelope(error)
+    updated_at = parsed.get("updated_at")
+    if updated_at is not None and not isinstance(updated_at, str):
+        return _bad_envelope("updated_at must be a string")
+    source_url = parsed.get("source_url")
+    if source_url is not None:
+        if not isinstance(source_url, str) or not _valid_source_url(source_url):
+            return _bad_envelope("source_url must be a relative path or an https URL")
+    envelope: dict[str, Any] = {"v": 1, "kind": kind, "data": data}
+    if isinstance(title, str):
+        envelope["title"] = title
+    if isinstance(updated_at, str):
+        envelope["updated_at"] = updated_at
+    if isinstance(source_url, str):
+        envelope["source_url"] = source_url
+    return {"ok": True, "envelope": envelope}
+
+
+def _bounded_timeout(value: Any, default: int = DEFAULT_TIMEOUT) -> int:
+    if isinstance(value, bool):
+        value = None
+    try:
+        timeout = int(value) if value is not None else default
+    except (TypeError, ValueError):
+        timeout = default
+    if timeout <= 0:
+        timeout = default
+    return min(timeout, MAX_TIMEOUT)
+
+
+async def run_block(block: dict[str, Any], folder: Any, timeout: Any = None) -> dict[str, Any]:
+    """Run one declared ``script`` block without a shell (argv only), cwd = project folder.
+
+    The child is killed on timeout, stdout is capped at 256 KiB (over that is an envelope error)
+    and stderr keeps its last 500 characters for a ``script_failed`` message. Returns
+    ``{status, code, error, result, exit_code, duration_ms}``; failures never raise.
+    """
+    started = time.monotonic()
+
+    def outcome(status: str, code: Optional[str], error: Optional[str], result: Any = None,
+                exit_code: Optional[int] = None) -> dict[str, Any]:
+        return {"status": status, "code": code, "error": error, "result": result,
+                "exit_code": exit_code,
+                "duration_ms": int((time.monotonic() - started) * 1000)}
+
+    command = block.get("command") if isinstance(block, dict) else None
+    resolved = resolve_command(folder, command)
+    if not resolved.get("ok"):
+        return outcome("error", "bad_path", str(resolved.get("error") or "bad path"))
+    budget = _bounded_timeout(timeout if timeout is not None else block.get("timeout"))
+    argv = resolved["argv"]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv, cwd=str(folder), stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=_child_env())
+    except (OSError, ValueError) as exc:
+        return outcome("error", "script_failed",
+                       f"cannot start {Path(argv[0]).name}: {exc}")
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+    state = {"stdout": 0, "stderr": 0, "truncated": False}
+
+    async def pump_stdout() -> None:
+        assert proc.stdout is not None
+        while True:
+            chunk = await proc.stdout.read(65536)
+            if not chunk:
+                return
+            room = MAX_STDOUT_BYTES - state["stdout"]
+            if room > 0:
+                kept = chunk[:room]
+                stdout_chunks.append(kept)
+                state["stdout"] += len(kept)
+            if len(chunk) > max(room, 0):
+                state["truncated"] = True
+
+    async def pump_stderr() -> None:
+        assert proc.stderr is not None
+        while True:
+            chunk = await proc.stderr.read(65536)
+            if not chunk:
+                return
+            stderr_chunks.append(chunk)
+            state["stderr"] += len(chunk)
+            while state["stderr"] > MAX_STDERR_BYTES and stderr_chunks:
+                dropped = stderr_chunks.pop(0)
+                state["stderr"] -= len(dropped)
+
+    async def communicate() -> None:
+        await asyncio.gather(pump_stdout(), pump_stderr())
+        await proc.wait()
+
+    try:
+        await asyncio.wait_for(communicate(), budget)
+    except (asyncio.TimeoutError, TimeoutError):
+        try:
+            if proc.returncode is None:
+                proc.kill()
+        except ProcessLookupError:
+            pass
+        try:
+            await proc.wait()
+        except (ProcessLookupError, OSError):
+            pass
+        return outcome("error", "timeout", f"script timed out after {budget}s")
+
+    exit_code = proc.returncode
+    stderr_text = b"".join(stderr_chunks).decode("utf-8", "replace").strip()
+    if exit_code != 0:
+        tail = stderr_text[-500:]
+        message = f"script exited with code {exit_code}"
+        if tail:
+            message = f"{message}: {tail}"
+        return outcome("error", "script_failed", message, exit_code=exit_code)
+    if state["truncated"]:
+        return outcome("error", "bad_envelope",
+                       "stdout exceeded 256 KiB and was truncated", exit_code=exit_code)
+    text = b"".join(stdout_chunks).decode("utf-8", "replace")
+    parsed = parse_envelope(text)
+    if not parsed.get("ok"):
+        return outcome("error", str(parsed.get("code") or "bad_envelope"),
+                       str(parsed.get("error") or "invalid envelope"), exit_code=exit_code)
+    return outcome("ok", None, None, result=parsed["envelope"], exit_code=exit_code)
+
+
+def _git_head(folder: Any) -> str:
+    """The HEAD sha of the project folder read directly from ``.git`` (no subprocess)."""
+    root = Path(folder)
+    gitdir = root / ".git"
+    try:
+        if gitdir.is_file():
+            pointer = gitdir.read_text(encoding="utf-8").strip()
+            if pointer.startswith("gitdir:"):
+                gitdir = (root / pointer[len("gitdir:"):].strip()).resolve()
+        head = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
+        if not head.startswith("ref:"):
+            return head
+        ref = head[len("ref:"):].strip()
+        ref_file = gitdir / ref
+        if ref_file.is_file():
+            return ref_file.read_text(encoding="utf-8").strip()
+        packed = gitdir / "packed-refs"
+        if packed.is_file():
+            for line in packed.read_text(encoding="utf-8").splitlines():
+                if line and not line.startswith("#") and line.endswith(" " + ref):
+                    return line.split()[0]
+    except (OSError, UnicodeDecodeError):
+        pass
+    return ""
+
+
+def _block_input_hash(block: dict[str, Any], folder: Any, manifest: dict[str, Any]) -> str:
+    parts = [str(manifest.get("sha") or ""), str(manifest.get("mtime") or ""),
+             _git_head(folder)]
+    command = block.get("command")
+    if isinstance(command, list) and command and isinstance(command[0], str):
+        try:
+            script = (Path(folder) / command[0]).resolve(strict=True)
+            parts.append(str(script.stat().st_mtime_ns))
+        except (OSError, RuntimeError, ValueError):
+            parts.append("")
+    return hashlib.sha1(":".join(parts).encode("utf-8")).hexdigest()
+
+
+def _block_entry(block: dict[str, Any], old: Any, attempt: dict[str, Any], at: str,
+                 input_hash: str) -> dict[str, Any]:
+    """The cached block row after one run; an error keeps the previous result beside it."""
+    entry = declared_block(block)
+    entry["input_hash"] = input_hash
+    entry["duration_ms"] = attempt.get("duration_ms", 0)
+    if attempt.get("status") == "ok":
+        entry["status"] = "ok"
+        entry["result"] = attempt.get("result")
+        entry["error"] = None
+        entry["updated_at"] = at
+    else:
+        entry["status"] = "error"
+        entry["error"] = attempt.get("error")
+        previous = old.get("result") if isinstance(old, dict) else None
+        if previous is not None:
+            entry["result"] = previous
+            entry["updated_at"] = (old.get("updated_at") if isinstance(old, dict) else None) or at
+        else:
+            entry["updated_at"] = at
+    return entry
+
+
+async def refresh_dashboard(project_id: str, folder: Any, repo: Any, folders: Any = None,
+                            block_id: Optional[str] = None) -> dict[str, Any]:
+    """Run declared script blocks for a project and return ``{ok, blocks, ran, errors}``.
+
+    Only commands from the manifest run; the HTTP body chooses at most *block_id*. Without it
+    every declared script block runs sequentially. A failure of one block is recorded on that
+    block and does not stop the others; a previous ok ``result`` survives an error beside it.
+    ``runs[]`` in the cache keeps the newest 50 attempts.
+    """
+    now = _now_iso()
+    path = str(Path(folder))
+    roots = list(folders) if folders else [folder]
+    manifest = read_manifest(roots)
+    if manifest.get("exists") and not manifest.get("ok"):
+        summary = _manifest_summary(manifest)
+        return {"ok": False, "code": "bad_manifest", "error": manifest.get("error"),
+                "project_id": project_id, "path": path, "manifest": summary,
+                "blocks": [], "ran": [], "errors": {}, "fetched_at": now}
+    data = manifest.get("data") if manifest.get("ok") else None
+    declared = data.get("blocks") if isinstance(data, dict) else []
+    declared = declared if isinstance(declared, list) else []
+    targets: list[dict[str, Any]]
+    if block_id is not None:
+        match = next((block for block in declared
+                      if isinstance(block, dict) and block.get("id") == block_id), None)
+        if match is None:
+            return {"ok": False, "code": "unknown_block",
+                    "error": f"Block {block_id!r} is not declared in the manifest.",
+                    "project_id": project_id, "path": path, "blocks": [], "ran": [],
+                    "errors": {}, "fetched_at": now}
+        if match.get("source") != "script":
+            return {"ok": False, "code": "unknown_block",
+                    "error": f"Block {block_id!r} is not a script block.",
+                    "project_id": project_id, "path": path, "blocks": [], "ran": [],
+                    "errors": {}, "fetched_at": now}
+        targets = [match]
+    else:
+        targets = [block for block in declared
+                   if isinstance(block, dict) and block.get("source") == "script"]
+
+    cache = load_cache(project_id) or {}
+    raw_blocks = cache.get("blocks")
+    cache_blocks: dict[str, Any] = dict(raw_blocks) if isinstance(raw_blocks, dict) else {}
+    raw_runs = cache.get("runs")
+    runs: list[dict[str, Any]] = list(raw_runs) if isinstance(raw_runs, list) else []
+    ran: list[str] = []
+    errors: dict[str, str] = {}
+    for block in targets:
+        bid = block["id"]
+        old = cache_blocks.get(bid) if isinstance(cache_blocks.get(bid), dict) else {}
+        started = time.monotonic()
+        attempt = await run_block(block, str(folder), block.get("timeout"))
+        if not attempt.get("duration_ms"):
+            attempt["duration_ms"] = int((time.monotonic() - started) * 1000)
+        at = _now_iso()
+        entry = _block_entry(block, old, attempt, at, _block_input_hash(block, folder, manifest))
+        cache_blocks[bid] = entry
+        runs.append({"id": bid, "at": at, "duration_ms": attempt.get("duration_ms", 0),
+                     "exit_code": attempt.get("exit_code")})
+        runs = runs[-MAX_RUNS:]
+        ran.append(bid)
+        if attempt.get("status") != "ok":
+            errors[bid] = str(attempt.get("error") or attempt.get("code") or "failed")
+        manifest_cache: dict[str, Any] = {}
+        if manifest.get("exists"):
+            manifest_cache = {"path": manifest.get("path"), "mtime": manifest.get("mtime"),
+                              "sha": manifest.get("sha")}
+        snapshot = {
+            "version": CACHE_VERSION, "project_id": project_id, "path": path,
+            "manifest": manifest_cache, "blocks": cache_blocks, "runs": runs,
+            "fetched_at": at,
+        }
+        try:
+            save_cache(project_id, snapshot)
+        except (OSError, ValueError) as exc:
+            log.warning("project-command-center: dashboard cache write failed for %s: %s",
+                        project_id, exc)
+    result = read_dashboard(project_id, folder, repo, folders=roots)
+    if not result.get("ok"):
+        return result
+    return {"ok": True, "project_id": project_id, "path": path,
+            "blocks": result.get("blocks", []), "ran": ran, "errors": errors,
+            "manifest": result.get("manifest"), "fetched_at": result.get("fetched_at")}
 
 
 # --- Blocks ------------------------------------------------------------------

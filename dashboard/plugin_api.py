@@ -3697,25 +3697,37 @@ async def dashboard(project_id: Optional[str] = Query(
 
 @router.post("/dashboard/refresh")
 async def dashboard_refresh(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-    """Recompute the dashboard blocks for ``{project_id}`` and return ``{ok, blocks}``.
+    """Run the declared script blocks for ``{project_id, block_id?}`` and answer the dashboard.
 
-    Synchronous and idempotent; no command is taken from the body and nothing runs in this
-    slice. The same refusal codes as ``GET /dashboard`` apply, with HTTP 200 and ``ok: false``.
+    Without ``block_id`` every declared script block runs; with it only that block. The command
+    always comes from the manifest — a ``command`` key in the body is ignored. Synchronous, one
+    ``timeout`` per block. Answer ``{ok, blocks, ran, errors}``; refusals are HTTP 200 with
+    ``ok: false``: ``folder_missing`` / ``not_a_project`` / ``bad_manifest`` / ``unknown_block``.
+    An empty or malformed ``project_id`` is HTTP 400.
     """
     pid = _dashboard_project_id(payload.get("project_id"))
     folders, refusal = _dashboard_folders(pid)
     if refusal is not None or not folders:
         return refusal or _dashboard_refusal(pid, "not_a_project", f"Project {pid} has no folder.")
+    raw_block = payload.get("block_id")
+    block_id: Optional[str] = None
+    if raw_block is not None:
+        block_id = str(raw_block).strip()
+        if not _DASHBOARD_ID_RE.fullmatch(block_id):
+            return {"ok": False, "code": "unknown_block",
+                    "error": f"Block {raw_block!r} is not a valid block id.",
+                    "project_id": pid, "path": None, "blocks": [], "ran": [], "errors": {}}
     folder = folders[0]
     repo_payload = await _repo_read(folder)
     try:
-        result = await asyncio.to_thread(_dashboard().read_dashboard, pid, str(folder),
-                                         repo_payload, [str(one) for one in folders])
+        result = await _dashboard().refresh_dashboard(
+            pid, str(folder), repo_payload, folders=[str(one) for one in folders],
+            block_id=block_id)
     except Exception as exc:
         log.warning("project-command-center: dashboard refresh failed for %s: %s", pid, exc)
-        return {"ok": False, "code": "upstream_error", "blocks": [],
+        return {"ok": False, "code": "upstream_error", "blocks": [], "ran": [], "errors": {},
                 "error": f"The dashboard of {folder} could not be refreshed.", "project_id": pid}
-    return {"ok": True, "blocks": result.get("blocks", [])}
+    return result
 
 
 @router.get("/git/graph")
