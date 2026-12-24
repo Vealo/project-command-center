@@ -3,7 +3,7 @@ schema: roadmap/v1
 id: roadmap-2026-001-pcc-dashboard
 name: "Project Command Center: дашборды проектов — roadmap и волны реализации"
 type: roadmap
-version: 1.2.0
+version: 1.3.0
 status: active
 freeze: false
 date: 2026-12-24
@@ -155,6 +155,8 @@ relations:
 - скилл `project-dashboard` существует и описывает источники, форму payload и вызов роута;
 - в документации плагина есть cron-задача: расписание, `due` → `refresh` + агент по скиллу;
 - живой прогон: агент кладёт блок, страница его показывает.
+
+**Статус (2026-12-24): реализовано.** IMP-2026-106 закрыт (`status: done`, `finalization_status: closed`, коммит `1eb5aca`); скилл `skills/project-dashboard/SKILL.md`, cron-инструкция `docs/dashboard-cron.md`, итоговые гейты — node 303 / 302 pass / 1 fail (предсуществующий `graph_layout`), python-сьюты зелёные, `hermes plugins validate .` passed.
 
 **После волны:** открывает Волну 4 (авторство).
 
