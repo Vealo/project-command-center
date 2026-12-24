@@ -3065,6 +3065,8 @@ const S = {
   dashListHint: { fontSize: '0.6875rem', color: 'var(--ui-text-quaternary)' },
   dashText: { fontSize: '0.75rem', lineHeight: 1.5, color: 'var(--ui-text-secondary)', whiteSpace: 'pre-wrap', minWidth: 0 },
   dashMarkdown: { fontSize: '0.75rem', lineHeight: 1.5, color: 'var(--ui-text-secondary)', minWidth: 0 },
+  dashCardFoot: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' },
+  dashCardAge: { fontSize: '0.6875rem', color: 'var(--ui-text-quaternary)' },
   // The GitHub surface: one accent at most per row, separators between rows and
   // nothing else. Everything here is small type over tabular numerals.
   ghHead: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 },
@@ -11283,7 +11285,28 @@ function DashboardBlockBody({ kind, data }) {
   return null
 }
 
-function DashboardBlockCard({ block }) {
+// Compact block age for the dashboard footer: 5m ago, 2h ago, 3d ago. The section
+// re-renders on its query poll, so the text follows the clock without its own timer.
+function dashAgeText(value, now = Date.now()) {
+  const ms = stampMs(value)
+
+  if (!ms) return ''
+  const diff = now - ms
+
+  if (diff < 60000) return 'just now'
+  const minutes = Math.floor(diff / 60000)
+
+  if (minutes < 60) return `${minutes}m ago`
+  const hours = Math.floor(diff / 3600000)
+
+  if (hours < 24) return `${hours}h ago`
+
+  return `${Math.floor(diff / 86400000)}d ago`
+}
+
+function DashboardBlockCard({ block, projectId = '' }) {
+  const [spin, setSpin] = useState(false)
+
   if (!block || typeof block !== 'object') return null
 
   const status = block.status ? String(block.status) : ''
@@ -11296,6 +11319,19 @@ function DashboardBlockCard({ block }) {
     : status === 'error'
       ? 'The block failed to build.'
       : ''
+  const age = dashAgeText(block.updated_at)
+  const refreshBlock = () => {
+    if (spin || !projectId || !block.id) return
+    setSpin(true)
+    boardRest('/dashboard/refresh', { method: 'POST', body: { project_id: projectId, block_id: block.id } })
+      .then(res => {
+        if (!res || res.ok === false) throw new Error((res && res.error) || 'The block did not refresh.')
+
+        return queryClient.invalidateQueries({ queryKey: [QUERY_ROOT, 'dashboard', projectId] })
+      })
+      .catch(err => host.notify({ kind: 'warning', message: String((err && err.message) || err) }))
+      .finally(() => setSpin(false))
+  }
 
   return jsxs('div', {
     style: S.dashCard,
@@ -11313,7 +11349,25 @@ function DashboardBlockCard({ block }) {
             kind: block.kind || (block.result && block.result.kind) || 'metrics'
           })
         : null,
-      errorText ? jsx('div', { role: 'alert', style: S.dashError, children: errorText }) : null
+      errorText ? jsx('div', { role: 'alert', style: S.dashError, children: errorText }) : null,
+      jsxs('div', {
+        style: S.dashCardFoot,
+        children: [
+          age ? jsx('span', { style: S.dashCardAge, children: age }) : null,
+          status === 'stale' ? jsx(Badge, { size: 'xs', variant: 'warn', children: 'stale' }) : null,
+          jsx('span', { style: S.grow }),
+          block.source === 'script'
+            ? jsx(Button, {
+                'aria-label': 'Refresh block',
+                disabled: spin,
+                onClick: refreshBlock,
+                size: 'xs',
+                variant: 'ghost',
+                children: 'Обновить'
+              })
+            : null
+        ]
+      })
     ]
   })
 }
@@ -11370,7 +11424,7 @@ function DashboardSection({ projectId, folder = '' }) {
       }),
       jsx('div', {
         style: S.dashBlocks,
-        children: blocks.map(block => jsx(DashboardBlockCard, { block, key: block.id || block.title }))
+        children: blocks.map(block => jsx(DashboardBlockCard, { block, projectId, key: block.id || block.title }))
       })
     ]
   })

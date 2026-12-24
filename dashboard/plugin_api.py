@@ -3695,6 +3695,36 @@ async def dashboard(project_id: Optional[str] = Query(
                 "fetched_at": _now_iso()}
 
 
+@router.get("/dashboard/due")
+async def dashboard_due(project_id: Optional[str] = Query(
+        None, description="The board project id, e.g. p_...")) -> dict[str, Any]:
+    """Declared script blocks that a refresh would recalculate.
+
+    Answer ``{ok, due: [{id, reason}]}`` with ``reason`` in ``ttl | input | never`` and the
+    blocks ordered by ``priority``. ``never`` is a script block with no stored result; ``ttl``
+    an expired ttl; ``input`` a moved project HEAD, manifest mtime or script mtime. Read-only:
+    nothing is written here, and a ``POST /dashboard/refresh`` empties the list. Refusals are
+    HTTP 200 with ``ok: false`` and ``due: []`` (``folder_missing``, ``not_a_project``,
+    ``bad_manifest``); an empty or malformed ``project_id`` is HTTP 400.
+    """
+    pid = _dashboard_project_id(project_id)
+    folders, refusal = _dashboard_folders(pid)
+    if refusal is not None or not folders:
+        return {**(refusal or _dashboard_refusal(pid, "not_a_project",
+                                                 f"Project {pid} has no folder.")), "due": []}
+    folder = folders[0]
+    repo_payload = await _repo_read(folder)
+    try:
+        return await asyncio.to_thread(_dashboard().due_blocks, pid, str(folder), repo_payload,
+                                       [str(one) for one in folders])
+    except Exception as exc:
+        log.warning("project-command-center: dashboard due read failed for %s: %s", pid, exc)
+        return {"ok": False, "code": "upstream_error",
+                "error": f"The dashboard of {folder} could not be read.", "project_id": pid,
+                "path": str(folder), "manifest": {"exists": False}, "due": [],
+                "fetched_at": _now_iso()}
+
+
 @router.post("/dashboard/refresh")
 async def dashboard_refresh(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
     """Run the declared script blocks for ``{project_id, block_id?}`` and answer the dashboard.

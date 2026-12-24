@@ -416,7 +416,7 @@ def read_manifest(folder: Any) -> dict[str, Any]:
     """
     result: dict[str, Any] = {
         "ok": True, "exists": False, "code": None, "error": None,
-        "path": None, "mtime": None, "sha": None, "data": None, "warnings": [],
+        "path": None, "mtime": None, "mtime_ns": None, "sha": None, "data": None, "warnings": [],
     }
     for root in _manifest_roots(folder):
         try:
@@ -448,6 +448,7 @@ def read_manifest(folder: Any) -> dict[str, Any]:
             return _manifest_fail(result, f"manifest cannot be read: {exc.strerror or exc}")
         result["path"] = str(resolved)
         result["mtime"] = stat.st_mtime
+        result["mtime_ns"] = stat.st_mtime_ns
         result["sha"] = hashlib.sha1(raw_bytes).hexdigest()
         try:
             raw = tomllib.loads(raw_bytes.decode("utf-8"))
@@ -905,17 +906,116 @@ def _git_head(folder: Any) -> str:
     return ""
 
 
-def _block_input_hash(block: dict[str, Any], folder: Any, manifest: dict[str, Any]) -> str:
-    parts = [str(manifest.get("sha") or ""), str(manifest.get("mtime") or ""),
-             _git_head(folder)]
-    command = block.get("command")
-    if isinstance(command, list) and command and isinstance(command[0], str):
-        try:
-            script = (Path(folder) / command[0]).resolve(strict=True)
-            parts.append(str(script.stat().st_mtime_ns))
-        except (OSError, RuntimeError, ValueError):
-            parts.append("")
+# --- Freshness ---------------------------------------------------------------
+
+def _mtime_part(value: Any) -> str:
+    """One stable text key for a file mtime: nanoseconds, or empty when it is absent."""
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value) if value > 0 else ""
+    if isinstance(value, float):
+        return str(int(round(value * 1_000_000_000))) if value > 0 else ""
+    return str(value).strip()
+
+
+def input_hash(folder: Any, manifest_mtime: Any = None,
+               script_mtime: Any = None) -> str:
+    """sha1 over the project folder HEAD, the manifest mtime and the script mtime.
+
+    One digest per set of inputs (spec §6): a new commit, a touched manifest or an edited
+    script changes it, so a block stored under the old digest reads as ``stale``.
+    """
+    parts = [_git_head(folder), _mtime_part(manifest_mtime), _mtime_part(script_mtime)]
     return hashlib.sha1(":".join(parts).encode("utf-8")).hexdigest()
+
+
+def _manifest_mtime_ns(manifest: dict[str, Any]) -> Optional[int]:
+    value = manifest.get("mtime_ns")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    mtime = manifest.get("mtime")
+    if isinstance(mtime, (int, float)) and not isinstance(mtime, bool):
+        return int(round(float(mtime) * 1_000_000_000))
+    return None
+
+
+def _script_mtime_ns(folder: Any, command: Any) -> Optional[int]:
+    if not isinstance(command, list) or not command or not isinstance(command[0], str):
+        return None
+    try:
+        script = (Path(folder) / command[0]).resolve(strict=True)
+        return script.stat().st_mtime_ns
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _block_input_hash(block: dict[str, Any], folder: Any, manifest: dict[str, Any]) -> str:
+    return input_hash(folder, _manifest_mtime_ns(manifest),
+                      _script_mtime_ns(folder, block.get("command")))
+
+
+def _to_ms(value: Any) -> Optional[float]:
+    """Epoch milliseconds from a datetime, ISO string, or epoch seconds/milliseconds."""
+    if isinstance(value, datetime):
+        moment = value if value.tzinfo else value.astimezone()
+        return moment.timestamp() * 1000.0
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        return number if number >= 1e12 else number * 1000.0
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+        return number if number >= 1e12 else number * 1000.0
+    if moment.tzinfo is None:
+        moment = moment.astimezone()
+    return moment.timestamp() * 1000.0
+
+
+def _ttl_seconds(block: dict[str, Any]) -> int:
+    ttl = block.get("ttl")
+    if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl <= 0:
+        return DEFAULT_TTL
+    return ttl
+
+
+def stale_reason(block: dict[str, Any], now: Any = None,
+                 current_hash: Optional[str] = None) -> Optional[str]:
+    """``ttl`` or ``input`` for an ``ok``/``error`` block whose data went stale, else ``None``."""
+    if not isinstance(block, dict) or block.get("status") not in ("ok", "error"):
+        return None
+    now_ms = _to_ms(now if now is not None else datetime.now().astimezone())
+    if now_ms is not None:
+        updated_ms = _to_ms(block.get("updated_at"))
+        if updated_ms is not None and now_ms - updated_ms > _ttl_seconds(block) * 1000:
+            return "ttl"
+    stored = block.get("input_hash")
+    expected = current_hash if current_hash is not None else block.get("input_hash_now")
+    if stored and expected and str(stored) != str(expected):
+        return "input"
+    return None
+
+
+def decorate_status(block: dict[str, Any], now: Any = None,
+                    current_hash: Optional[str] = None) -> dict[str, Any]:
+    """Return the block with ``status: "stale"`` when its ttl or input hash moved.
+
+    Only ``ok`` and ``error`` blocks can go stale; ``missing`` already means "no data". A copy
+    is returned, so the raw block that goes into the cache never carries ``stale``.
+    """
+    reason = stale_reason(block, now, current_hash)
+    if reason is None:
+        return block
+    return {**block, "status": "stale"}
 
 
 def _block_entry(block: dict[str, Any], old: Any, attempt: dict[str, Any], at: str,
@@ -1120,25 +1220,24 @@ def builtin_blocks(project_id: str, folder: Any, repo: Any) -> list[dict[str, An
     return blocks
 
 
-def read_dashboard(project_id: str, folder: Any, repo: Any,
-                   folders: Any = None) -> dict[str, Any]:
-    """Build the ``GET /dashboard`` answer, merging the manifest blocks and refreshing the cache.
+def _dashboard_view(project_id: str, folder: Any, repo: Any, folders: Any = None,
+                    now: Optional[str] = None,
+                    save: bool = True) -> tuple[dict[str, Any], dict[str, str]]:
+    """Build the dashboard answer plus the per-block stale reasons.
 
-    Builtin blocks (``git``, ``gates``) and blocks declared in ``.hermes/dashboard.toml`` are
-    merged by ``merge_blocks``. A declared block with no cached result yet is ``missing`` and
-    carries no ``result``; nothing is executed here (a script runs only on ``refresh``). A
-    broken manifest answers ``ok: false, code: "bad_manifest"`` and draws no blocks at all.
-    A cache write failure is logged and never costs the caller its page.
+    The cache always receives the raw blocks; a stale status is computed on the returned copy
+    only, from the block ttl, its stored ``input_hash`` and the current HEAD / manifest mtime /
+    script mtime. ``save=False`` answers the same view for a read-only caller (``due``).
     """
-    now = _now_iso()
+    now_iso = now if isinstance(now, str) and now else _now_iso()
     path = str(Path(folder))
     roots = list(folders) if folders else [folder]
     manifest = read_manifest(roots)
     if manifest.get("exists") and not manifest.get("ok"):
         summary = _manifest_summary(manifest)
-        return {"ok": False, "code": "bad_manifest", "error": manifest.get("error"),
-                "project_id": project_id, "path": path, "manifest": summary,
-                "blocks": [], "fetched_at": now}
+        return ({"ok": False, "code": "bad_manifest", "error": manifest.get("error"),
+                 "project_id": project_id, "path": path, "manifest": summary,
+                 "blocks": [], "fetched_at": now_iso}, {})
     existing = load_cache(project_id) or {}
     raw_blocks = existing.get("blocks")
     cached_blocks: dict[str, Any] = raw_blocks if isinstance(raw_blocks, dict) else {}
@@ -1154,18 +1253,82 @@ def read_dashboard(project_id: str, folder: Any, repo: Any,
     if manifest.get("exists"):
         manifest_cache = {"path": manifest.get("path"), "mtime": manifest.get("mtime"),
                           "sha": manifest.get("sha")}
-    cache = {
-        "version": CACHE_VERSION,
-        "project_id": project_id,
-        "path": path,
-        "manifest": manifest_cache,
-        "blocks": {block["id"]: block for block in blocks},
-        "runs": runs,
-        "fetched_at": now,
-    }
-    try:
-        save_cache(project_id, cache)
-    except (OSError, ValueError) as exc:
-        log.warning("project-command-center: dashboard cache write failed for %s: %s", project_id, exc)
-    return {"ok": True, "project_id": project_id, "path": path,
-            "manifest": _manifest_summary(manifest), "blocks": blocks, "fetched_at": now}
+    if save:
+        cache = {
+            "version": CACHE_VERSION,
+            "project_id": project_id,
+            "path": path,
+            "manifest": manifest_cache,
+            "blocks": {block["id"]: block for block in blocks},
+            "runs": runs,
+            "fetched_at": now_iso,
+        }
+        try:
+            save_cache(project_id, cache)
+        except (OSError, ValueError) as exc:
+            log.warning("project-command-center: dashboard cache write failed for %s: %s",
+                        project_id, exc)
+    reasons: dict[str, str] = {}
+    shown: list[dict[str, Any]] = []
+    manifest_mtime = _manifest_mtime_ns(manifest)
+    for block in blocks:
+        current: Optional[str] = None
+        if block.get("source") != "builtin":
+            current = input_hash(folder, manifest_mtime,
+                                 _script_mtime_ns(folder, block.get("command")))
+        reason = stale_reason(block, now_iso, current)
+        if reason:
+            reasons[block["id"]] = reason
+            block = decorate_status(block, now_iso, current)
+        shown.append(block)
+    return ({"ok": True, "project_id": project_id, "path": path,
+             "manifest": _manifest_summary(manifest), "blocks": shown,
+             "fetched_at": now_iso}, reasons)
+
+
+def read_dashboard(project_id: str, folder: Any, repo: Any,
+                   folders: Any = None) -> dict[str, Any]:
+    """Build the ``GET /dashboard`` answer, merging the manifest blocks and refreshing the cache.
+
+    Builtin blocks (``git``, ``gates``) and blocks declared in ``.hermes/dashboard.toml`` are
+    merged by ``merge_blocks``. A declared block with no cached result yet is ``missing`` and
+    carries no ``result``; nothing is executed here (a script runs only on ``refresh``). A
+    broken manifest answers ``ok: false, code: "bad_manifest"`` and draws no blocks at all.
+    A cached ``ok``/``error`` block whose ttl expired or whose ``input_hash`` no longer matches
+    the project HEAD, manifest mtime or script mtime is answered as ``status: "stale"``; that
+    status is computed on read and is never written to the cache.
+    A cache write failure is logged and never costs the caller its page.
+    """
+    result, _ = _dashboard_view(project_id, folder, repo, folders)
+    return result
+
+
+def due_blocks(project_id: str, folder: Any, repo: Any, folders: Any = None,
+               now: Optional[str] = None) -> dict[str, Any]:
+    """Declared script blocks a refresh would recalculate, ordered by ``priority``.
+
+    Answer ``{ok, due: [{id, reason}]}`` with ``reason`` in ``ttl | input | never``:
+    ``never`` is a script block with no stored result, ``ttl`` one whose ``updated_at`` is
+    older than its ``ttl``, and ``input`` one whose stored ``input_hash`` differs from the
+    current HEAD / manifest mtime / script mtime. A missing or stale block is read from the
+    same view as ``GET /dashboard``, so nothing is written here and a refresh clears the list.
+    """
+    result, reasons = _dashboard_view(project_id, folder, repo, folders, now=now, save=False)
+    if not result.get("ok"):
+        return {"ok": False, "code": result.get("code"), "error": result.get("error"),
+                "project_id": project_id, "path": result.get("path"),
+                "manifest": result.get("manifest"), "due": [],
+                "fetched_at": result.get("fetched_at")}
+    due: list[dict[str, str]] = []
+    candidates = [block for block in result.get("blocks", [])
+                  if isinstance(block, dict) and block.get("source") == "script"]
+    for block in sorted(candidates, key=_priority):
+        block_id = block.get("id")
+        if not isinstance(block_id, str):
+            continue
+        if block.get("status") == "missing":
+            due.append({"id": block_id, "reason": "never"})
+        elif reasons.get(block_id):
+            due.append({"id": block_id, "reason": reasons[block_id]})
+    return {"ok": True, "project_id": project_id, "path": result.get("path"),
+            "due": due, "fetched_at": result.get("fetched_at")}

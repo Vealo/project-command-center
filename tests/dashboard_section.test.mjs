@@ -266,3 +266,40 @@ test('the table, list, text and markdown styles exist and use theme tokens only'
   assert.match(added, /dashText: \{[^}]*var\(--ui-text-secondary\)/, 'text uses a text token')
   assert.match(added, /dashMarkdown: \{[^}]*var\(--ui-text-secondary\)/, 'markdown uses a text token')
 })
+
+test('a stale block carries the stale badge and its updated_at age in the footer', () => {
+  const card = body('DashboardBlockCard')
+  const styles = dashStyles()
+
+  assert.match(source, /function dashAgeText\(value, now = Date\.now\(\)\)/, 'one compact age helper')
+  assert.match(source, /return `\$\{minutes\}m ago`/, 'minutes read 5m ago')
+  assert.match(source, /return `\$\{hours\}h ago`/, 'hours read 2h ago')
+  assert.match(card, /const age = dashAgeText\(block\.updated_at\)/, 'the age comes from updated_at')
+  assert.match(card, /age \? jsx\('span', \{ style: S\.dashCardAge, children: age \}\) : null/,
+    'the age is rendered only when updated_at is known')
+  assert.match(card, /status === 'stale'/, 'stale has its own branch')
+  assert.match(card, /variant: 'warn', children: 'stale'/, 'the stale badge reads stale')
+  assert.match(card, /style: S\.dashCardFoot/, 'the footer is a separate row')
+  assert.match(styles, /dashCardFoot: \{/, 'the footer style exists')
+  assert.match(styles, /dashCardAge: \{[^}]*var\(--ui-text-quaternary\)/, 'the age uses a text token')
+  assert.doesNotMatch(styles, /#[0-9a-fA-F]{3,8}\b/, 'no hex colour in the dashboard styles')
+  assert.doesNotMatch(styles, /rgb\(|rgba\(|hsl\(|hsla\(/, 'no raw colour function')
+})
+
+test('a script block refreshes itself with block_id through boardRest, then invalidates', () => {
+  const card = body('DashboardBlockCard')
+  const section = body('DashboardSection')
+
+  assert.match(card, /const refreshBlock = \(\) => \{/, 'the card owns its refresh handler')
+  assert.match(card,
+    /boardRest\('\/dashboard\/refresh', \{ method: 'POST', body: \{ project_id: projectId, block_id: block\.id \} \}\)/,
+    'the block refresh posts project_id and block_id through boardRest')
+  assert.match(card, /queryClient\.invalidateQueries\(\{ queryKey: \[QUERY_ROOT, 'dashboard', projectId\] \}\)/,
+    'a block refresh invalidates the same dashboard query key')
+  assert.match(card, /children: 'Обновить'/, 'the block button is labelled Обновить')
+  assert.match(card, /block\.source === 'script'/, 'only a script block can be recalculated')
+  assert.match(section, /jsx\(DashboardBlockCard, \{ block, projectId, key: block\.id \|\| block\.title \}\)/,
+    'the section hands the project id to each card')
+  assert.doesNotMatch(card, /(?:^|[^.\w])fetch\(/, 'the card never fetches for itself')
+  assert.doesNotMatch(card, /\/api\//, 'no direct gateway API path')
+})

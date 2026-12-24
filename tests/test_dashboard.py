@@ -944,6 +944,171 @@ def main() -> int:
           and final_blocks.get("ok", {}).get("result", {}).get("kind") == "metrics",
           final_blocks.get("ok", {}).get("status"))
 
+    # --- IMP-105: freshness, stale on read, due ----------------------------
+    section("IMP-105: ttl boundary, input_hash, stale on read, /dashboard/due")
+    ttl_block = {"id": "x", "status": "ok", "source": "script", "ttl": 60,
+                 "updated_at": "2026-12-24T12:00:00+03:00", "input_hash": "same"}
+    ttl_fresh = dashboard.decorate_status(ttl_block, "2026-12-24T12:00:59+03:00", "same")
+    ttl_exact = dashboard.decorate_status(ttl_block, "2026-12-24T12:01:00+03:00", "same")
+    ttl_stale = dashboard.decorate_status(ttl_block, "2026-12-24T12:01:01+03:00", "same")
+    check("a block inside ttl stays ok", ttl_fresh.get("status") == "ok", ttl_fresh.get("status"))
+    check("a block exactly at its ttl is not stale yet", ttl_exact.get("status") == "ok",
+          ttl_exact.get("status"))
+    check("a block past ttl reads stale without mutating the input block",
+          ttl_stale.get("status") == "stale" and ttl_block.get("status") == "ok",
+          (ttl_stale.get("status"), ttl_block.get("status")))
+    hash_stale = dashboard.decorate_status(ttl_block, "2026-12-24T12:00:01+03:00", "other")
+    check("a changed input hash reads stale before ttl", hash_stale.get("status") == "stale",
+          hash_stale.get("status"))
+    stale_reason = dashboard.stale_reason(ttl_block, "2026-12-24T12:00:01+03:00", "other")
+    check("the stale reason for a changed hash is input", stale_reason == "input", stale_reason)
+    missing_old = {**ttl_block, "status": "missing", "updated_at": "2020-01-01T00:00:00+00:00"}
+    check("a missing block does not turn stale",
+          dashboard.decorate_status(missing_old, "2026-12-24T12:00:01+03:00", "other").get("status")
+          == "missing")
+    error_old = {**ttl_block, "status": "error", "updated_at": "2020-01-01T00:00:00+00:00"}
+    check("an error block can go stale",
+          dashboard.decorate_status(error_old, "2026-12-24T12:00:01+03:00", "same").get("status")
+          == "stale")
+
+    tproj = SCRATCH / "freshproj"
+    tscripts = tproj / "scripts"
+    tscripts.mkdir(parents=True)
+    (tproj / ".hermes").mkdir(parents=True)
+    (tproj / "README.md").write_text("fresh\n", encoding="utf-8")
+    tscript = tscripts / "hello.sh"
+    tscript.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' '{\"v\":1,\"kind\":\"text\",\"data\":{\"text\":\"fresh\"}}'\n",
+        encoding="utf-8")
+    tscript.chmod(0o755)
+    tmanifest = tproj / ".hermes" / "dashboard.toml"
+    tmanifest.write_text(
+        'version = 1\n\n'
+        '[[blocks]]\n'
+        'id = "first"\n'
+        'title = "First"\n'
+        'kind = "text"\n'
+        'source = "script"\n'
+        'command = ["scripts/hello.sh"]\n'
+        'priority = 5\n'
+        'ttl = 3600\n\n'
+        '[[blocks]]\n'
+        'id = "second"\n'
+        'title = "Second"\n'
+        'kind = "text"\n'
+        'source = "script"\n'
+        'command = ["scripts/hello.sh"]\n'
+        'priority = 10\n'
+        'ttl = 3600\n',
+        encoding="utf-8")
+    git(tproj, "init", "-q")
+    git(tproj, "add", "README.md", "scripts/hello.sh", ".hermes/dashboard.toml")
+    git(tproj, "commit", "-q", "-m", "initial")
+    store.set_projects([
+        {"id": "p_ttl", "label": "Fresh", "paths": [str(tproj)]},
+        {"id": "p_missing_due", "label": "Missing", "paths": [str(SCRATCH / "gone")]},
+    ])
+
+    tmanifest_ns = tmanifest.stat().st_mtime_ns
+    tscript_ns = tscript.stat().st_mtime_ns
+    hash_base = dashboard.input_hash(str(tproj), tmanifest_ns, tscript_ns)
+    check("input_hash is deterministic for the same HEAD, manifest and script mtimes",
+          hash_base == dashboard.input_hash(str(tproj), tmanifest_ns, tscript_ns)
+          and len(hash_base) == 40, hash_base)
+    check("input_hash changes with the script mtime",
+          dashboard.input_hash(str(tproj), tmanifest_ns, tscript_ns + 1) != hash_base)
+    check("input_hash changes with the manifest mtime",
+          dashboard.input_hash(str(tproj), tmanifest_ns + 1, tscript_ns) != hash_base)
+
+    due_before = client.get("/dashboard/due", params={"project_id": "p_ttl"}).json()
+    check("GET /dashboard/due lists never-run script blocks sorted by priority",
+          due_before.get("ok") is True
+          and due_before.get("due") == [{"id": "first", "reason": "never"},
+                                        {"id": "second", "reason": "never"}], due_before)
+
+    ttl_refresh = client.post("/dashboard/refresh", json={"project_id": "p_ttl"}).json()
+    check("refresh runs both script blocks of the freshness project",
+          ttl_refresh.get("ok") is True and ttl_refresh.get("ran") == ["first", "second"],
+          ttl_refresh.get("ran"))
+    due_after = client.get("/dashboard/due", params={"project_id": "p_ttl"}).json()
+    check("after POST /dashboard/refresh the due list is empty",
+          due_after.get("ok") is True and due_after.get("due") == [], due_after)
+
+    seeded_ttl = dashboard.load_cache("p_ttl") or {}
+    seeded_ttl["blocks"]["first"]["updated_at"] = "2020-01-01T00:00:00+00:00"
+    dashboard.save_cache("p_ttl", seeded_ttl)
+    due_ttl = client.get("/dashboard/due", params={"project_id": "p_ttl"}).json()
+    check("an expired ttl makes the block due with reason ttl",
+          due_ttl.get("due") == [{"id": "first", "reason": "ttl"}], due_ttl)
+    stale_dash = client.get("/dashboard", params={"project_id": "p_ttl"}).json()
+    stale_blocks = {block["id"]: block for block in stale_dash.get("blocks", [])}
+    check("GET /dashboard marks the expired block stale",
+          stale_blocks.get("first", {}).get("status") == "stale"
+          and stale_blocks.get("second", {}).get("status") == "ok",
+          {key: value.get("status") for key, value in stale_blocks.items()})
+    cached_ttl = dashboard.load_cache("p_ttl") or {}
+    check("stale is not written to the cache",
+          cached_ttl.get("blocks", {}).get("first", {}).get("status") == "ok",
+          cached_ttl.get("blocks", {}).get("first", {}).get("status"))
+    client.post("/dashboard/refresh", json={"project_id": "p_ttl"})
+    due_clear = client.get("/dashboard/due", params={"project_id": "p_ttl"}).json()
+    check("refresh clears the ttl due list", due_clear.get("due") == [], due_clear)
+
+    head_before = git(tproj, "rev-parse", "HEAD").strip()
+    (tproj / "README.md").write_text("fresh\nchanged\n", encoding="utf-8")
+    git(tproj, "add", "README.md")
+    git(tproj, "commit", "-q", "-m", "move head")
+    head_after = git(tproj, "rev-parse", "HEAD").strip()
+    check("the scratch project HEAD really moved", head_before != head_after)
+    check("input_hash changes when the project HEAD moves",
+          dashboard.input_hash(str(tproj), tmanifest_ns, tscript_ns) != hash_base)
+    head_dash = client.get("/dashboard", params={"project_id": "p_ttl"}).json()
+    head_blocks = {block["id"]: block for block in head_dash.get("blocks", [])}
+    check("a new commit makes both script blocks stale",
+          head_blocks.get("first", {}).get("status") == "stale"
+          and head_blocks.get("second", {}).get("status") == "stale",
+          {key: value.get("status") for key, value in head_blocks.items()})
+    cached_head = dashboard.load_cache("p_ttl") or {}
+    check("the cache keeps status ok after a stale read from a new HEAD",
+          cached_head.get("blocks", {}).get("first", {}).get("status") == "ok"
+          and cached_head.get("blocks", {}).get("second", {}).get("status") == "ok",
+          cached_head.get("blocks", {}).get("first", {}).get("status"))
+    due_head = client.get("/dashboard/due", params={"project_id": "p_ttl"}).json()
+    check("a moved HEAD makes both blocks due with reason input sorted by priority",
+          due_head.get("due") == [{"id": "first", "reason": "input"},
+                                  {"id": "second", "reason": "input"}], due_head)
+    client.post("/dashboard/refresh", json={"project_id": "p_ttl"})
+    due_head_cleared = client.get("/dashboard/due", params={"project_id": "p_ttl"}).json()
+    check("refresh after a new commit clears the due list",
+          due_head_cleared.get("due") == [], due_head_cleared)
+
+    tstat = tmanifest.stat()
+    os.utime(tmanifest, ns=(tstat.st_atime_ns, tstat.st_mtime_ns + 2_000_000_000))
+    due_manifest = client.get("/dashboard/due", params={"project_id": "p_ttl"}).json()
+    check("touching the manifest mtime makes both blocks due with reason input",
+          due_manifest.get("due") == [{"id": "first", "reason": "input"},
+                                      {"id": "second", "reason": "input"}], due_manifest)
+    manifest_dash = client.get("/dashboard", params={"project_id": "p_ttl"}).json()
+    manifest_blocks = {block["id"]: block for block in manifest_dash.get("blocks", [])}
+    check("a moved manifest mtime marks the blocks stale",
+          manifest_blocks.get("first", {}).get("status") == "stale"
+          and manifest_blocks.get("second", {}).get("status") == "stale",
+          {key: value.get("status") for key, value in manifest_blocks.items()})
+    client.post("/dashboard/refresh", json={"project_id": "p_ttl"})
+    due_manifest_cleared = client.get("/dashboard/due", params={"project_id": "p_ttl"}).json()
+    check("refresh after a moved manifest clears the due list",
+          due_manifest_cleared.get("due") == [], due_manifest_cleared)
+
+    due_gone = client.get("/dashboard/due", params={"project_id": "p_missing_due"}).json()
+    check("GET /dashboard/due for a gone folder is folder_missing with due []",
+          due_gone.get("ok") is False and due_gone.get("code") == "folder_missing"
+          and due_gone.get("due") == [], due_gone.get("code"))
+    check("GET /dashboard/due without project_id is 400",
+          client.get("/dashboard/due").status_code == 400)
+    check("GET /dashboard/due with a relative project_id is 400",
+          client.get("/dashboard/due", params={"project_id": "../etc"}).status_code == 400)
+
     print(f"\n{len(FAILURES)} failure(s) in {time.monotonic() - started:.1f}s")
     if FAILURES:
         for name in FAILURES:
