@@ -3,7 +3,7 @@ schema: roadmap/v1
 id: roadmap-2026-001-pcc-dashboard
 name: "Project Command Center: дашборды проектов — roadmap и волны реализации"
 type: roadmap
-version: 1.4.0
+version: 1.5.0
 status: active
 freeze: false
 date: 2026-12-24
@@ -159,6 +159,8 @@ IMP-2026-109 (cron-задача на проект, управляемая из �
 - живой прогон: агент кладёт блок, страница его показывает.
 
 **Статус (2026-12-24): реализовано.** IMP-2026-106 закрыт (`status: done`, `finalization_status: closed`, коммит `1eb5aca`); скилл `skills/project-dashboard/SKILL.md`, cron-инструкция `docs/dashboard-cron.md`, итоговые гейты — node 303 / 302 pass / 1 fail (предсуществующий `graph_layout`), python-сьюты зелёные, `hermes plugins validate .` passed.
+
+**Статус (2026-12-24): реализовано.** IMP-2026-109 закрыт (`status: done`, `finalization_status: closed`, коммиты `385c71b`, `56ebf50`): роуты `/dashboard/cron`, `/dashboard/cron/run`, `/dashboard/cron/remove` и форма «Расписание» в секции Dashboard (создание/правка/пауза/запуск/удаление задачи `pcc-dashboard-…` через CLI `hermes cron`). Итоговые гейты — node 309 / 308 pass / 1 fail (предсуществующий `graph_layout`), python-сьюты зелёные, `hermes plugins validate .` passed.
 
 **После волны:** открывает Волну 4 (авторство).
 

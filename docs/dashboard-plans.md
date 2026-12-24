@@ -18,7 +18,7 @@ python-сьюты, `hermes plugins validate .`) и отдельным комми
 | [imp-2026-105](plans/imp-2026-105-dashboard-freshness.md) | Свежесть: `ttl`, `input_hash` (HEAD/mtime манифеста/скрипта), `stale` на чтении, `GET /dashboard/due`, бейджи в UI | 2 | 101, 103, 104 | ready |
 | [imp-2026-106](plans/imp-2026-106-dashboard-skill-blocks.md) | Skill-блоки: `POST /dashboard/block`, скилл `project-dashboard`, cron-обвязка (документ) | 3 | 102, 103, 105 | ready |
 | [imp-2026-107](plans/imp-2026-107-dashboard-authoring-skill.md) | Скилл авторства `project-dashboard-init` (пишет манифест по проекту), прогон на Plantixa | 4 | 102, 103, 104, 106 | ready |
-| [imp-2026-109](plans/imp-2026-109-dashboard-cron-control.md) | Cron-задача на проект: создание/правка/пауза/запуск/удаление через `hermes cron`, форма «Расписание» в секции Dashboard | 3 | 106 | ready |
+| [imp-2026-109](plans/imp-2026-109-dashboard-cron-control.md) | Cron-задача на проект: создание/правка/пауза/запуск/удаление через `hermes cron`, форма «Расписание» в секции Dashboard | 3 | 106 | done |
 | [imp-2026-108](plans/imp-2026-108-dashboard-history-export.md) | История значений блока, ссылки `source_url`, экспорт дашборда в HTML | 5 | 103, 104, 105 | ready |
 
 ## Порядок реализации по волнам

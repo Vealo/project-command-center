@@ -4,7 +4,7 @@ id: imp-2026-109-dashboard-cron-control
 name: "Дашборд проекта: cron-задача и форма расписания в плагине"
 type: imp
 version: 1.0.0
-status: ready
+status: done
 date: 2026-12-24
 author: Hermes
 tags: [dashboard, plugin, cron, ui]
@@ -14,11 +14,11 @@ baseline_commit: a6d0d67
 wave: 3
 phases: 3
 phase_statuses:
-  P1: pending
-  P2: pending
-  P3: pending
-progress: 0/3
-finalization_status: pending
+  P1: done
+  P2: done
+  P3: done
+progress: 3/3
+finalization_status: closed
 ---
 
 # Дашборд проекта: cron-задача и форма расписания в плагине
@@ -134,12 +134,16 @@ IMP-106 (скилл и документ cron), IMP-105 (`due`).
 
 ## Definition of Done
 
-- [ ] AC-109-1…AC-109-5 подтверждены.
-- [ ] Коммит `feat(dashboard): cron job control and schedule form in the plugin`.
+- [x] AC-109-1…AC-109-5 подтверждены.
+- [x] Коммит `feat(dashboard): cron job control and schedule form in the plugin`.
 
 ## Finalization audit
 
-Заполняется при закрытии.
+2026-12-24, выполнено (два коммита, ветка `feat/session-actions-and-providers`).
+
+- Коммиты: `385c71b` — feat(dashboard): cron job control routes backed by hermes cron (`dashboard_cron.py`, 4 роута, `tests/test_dashboard_cron.py`); `56ebf50` — feat(dashboard): schedule form for the project cron job (`DashboardCronPopover`).
+- Гейты: `node --check` OK; `node --test tests/*.test.mjs` 309 / 308 pass / 1 fail (предсуществующий `graph_layout`); `python3 tests/test_dashboard_cron.py` all checks passed; `test_dashboard.py` 0 failures; `test_session_actions.py` ok; `test_providers.py` 0; `hermes plugins validate .` passed.
+- Приёмка: оркестратор перезапустил гейты сам. Настоящий `hermes cron` в тестах не вызывался (подставной бинарник через `HERMES_CRON_BIN`); живая задача в UI не создавалась — требует перезапуска приложения и тикета дашборда.
 
 ## Closure
 
