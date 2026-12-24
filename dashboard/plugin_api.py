@@ -3577,56 +3577,116 @@ def _dashboard_refusal(project_id: str, code: str, error: str,
             "manifest": {"exists": False}, "blocks": [], "fetched_at": _now_iso()}
 
 
-def _dashboard_folder(project_id: str) -> tuple[Optional[Path], Optional[dict[str, Any]]]:
-    """The project's primary folder from ``board.db``, or an ``ok:false`` refusal payload.
+def _dashboard_folders(project_id: str) -> tuple[list[Path], Optional[dict[str, Any]]]:
+    """The project's folders from ``board.db``, primary first, or an ``ok:false`` refusal.
 
     A project the board has never synced, or one with no folder attached, is ``not_a_project``;
-    a folder that no longer exists on disk is ``folder_missing``. Both are HTTP 200 states.
+    a primary folder that no longer exists on disk is ``folder_missing``. Both are HTTP 200
+    states. Remaining folders are kept when they resolve to existing directories, because the
+    manifest may live in any of them (spec §2).
     """
     try:
         project = _board_store().get_project(project_id)
     except Exception as exc:
-        return None, _board_failure(exc, project_id=project_id, path=None,
-                                    manifest={"exists": False}, blocks=[],
-                                    fetched_at=_now_iso())
+        return [], _board_failure(exc, project_id=project_id, path=None,
+                                  manifest={"exists": False}, blocks=[],
+                                  fetched_at=_now_iso())
     paths = [str(item) for item in ((project or {}).get("paths") or []) if str(item).strip()]
     if not project or not paths:
-        return None, _dashboard_refusal(project_id, "not_a_project",
-                                        f"Project {project_id} has no folder on this machine.")
+        return [], _dashboard_refusal(project_id, "not_a_project",
+                                      f"Project {project_id} has no folder on this machine.")
     raw = paths[0]
     folder = Path(raw).expanduser()
     if not folder.is_absolute():
-        return None, _dashboard_refusal(project_id, "folder_missing",
-                                        f"Folder not found: {raw}", raw)
+        return [], _dashboard_refusal(project_id, "folder_missing",
+                                      f"Folder not found: {raw}", raw)
     try:
-        resolved = folder.resolve(strict=True)
+        primary = folder.resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
-        return None, _dashboard_refusal(project_id, "folder_missing",
-                                        f"Folder not found: {raw}", raw)
-    if not resolved.is_dir():
-        return None, _dashboard_refusal(project_id, "folder_missing",
-                                        f"Folder not found: {raw}", raw)
-    return resolved, None
+        return [], _dashboard_refusal(project_id, "folder_missing",
+                                      f"Folder not found: {raw}", raw)
+    if not primary.is_dir():
+        return [], _dashboard_refusal(project_id, "folder_missing",
+                                      f"Folder not found: {raw}", raw)
+    folders = [primary]
+    for item in paths[1:]:
+        candidate = Path(item).expanduser()
+        if not candidate.is_absolute():
+            continue
+        try:
+            resolved = candidate.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if resolved.is_dir() and resolved not in folders:
+            folders.append(resolved)
+    return folders, None
+
+
+def _dashboard_folder(project_id: str) -> tuple[Optional[Path], Optional[dict[str, Any]]]:
+    folders, refusal = _dashboard_folders(project_id)
+    if refusal is not None:
+        return None, refusal
+    return folders[0], None
+
+
+@router.get("/dashboard/manifest")
+async def dashboard_manifest(path: Optional[str] = Query(
+        None, description="Absolute path to the project folder")) -> dict[str, Any]:
+    """Parse ``<folder>/.hermes/dashboard.toml`` and answer the manifest plus its warnings.
+
+    A relative or missing ``path`` is ``bad_path`` and a path that is not an existing directory
+    is ``folder_missing`` — both HTTP 200 with ``ok: false``, as the plan asks. A manifest that
+    does not parse or breaks a field shape is ``bad_manifest``; absence is ``ok: true`` with
+    ``exists: false``.
+    """
+    if not path or not str(path).strip() or not Path(str(path)).expanduser().is_absolute():
+        return {"ok": False, "code": "bad_path",
+                "error": "path must be an absolute project folder",
+                "exists": False, "manifest": None, "warnings": []}
+    try:
+        folder = Path(str(path)).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return {"ok": False, "code": "folder_missing",
+                "error": f"Folder not found: {path}",
+                "exists": False, "manifest": None, "warnings": []}
+    if not folder.is_dir():
+        return {"ok": False, "code": "folder_missing",
+                "error": f"Folder not found: {path}",
+                "exists": False, "manifest": None, "warnings": []}
+    try:
+        result = await asyncio.to_thread(_dashboard().read_manifest, str(folder))
+    except Exception as exc:  # a broken module never turns the read into a 500
+        log.warning("project-command-center: manifest read failed for %s: %s", folder, exc)
+        return {"ok": False, "code": "upstream_error",
+                "error": f"The manifest of {folder} could not be read.",
+                "exists": False, "manifest": None, "warnings": []}
+    return {"ok": bool(result.get("ok")), "code": result.get("code"),
+            "error": result.get("error"), "exists": bool(result.get("exists")),
+            "path": result.get("path"), "mtime": result.get("mtime"),
+            "manifest": result.get("data"), "warnings": list(result.get("warnings") or [])}
 
 
 @router.get("/dashboard")
 async def dashboard(project_id: Optional[str] = Query(
         None, description="The board project id, e.g. p_...")) -> dict[str, Any]:
-    """The project's dashboard: builtin ``git`` and ``gates`` blocks plus the local cache state.
+    """The project's dashboard: builtin blocks merged with the project's manifest blocks.
 
-    Answer ``{ok, project_id, path, manifest, blocks, fetched_at}``; ``manifest.exists`` is always
-    false in this slice (the manifest is a later feature). A project that is not on the board or
-    has no folder is ``not_a_project``; a folder that is gone is ``folder_missing`` — both HTTP
-    200 with ``ok: false``. An empty or malformed ``project_id`` is HTTP 400. No block is built
-    without input data, so a project with no git and no ``.hermes/gates.json`` answers blocks: [].
+    Answer ``{ok, project_id, path, manifest, blocks, fetched_at}``. ``manifest`` carries
+    ``exists`` plus ``path``/``mtime``/``warnings`` when a manifest is present, and a broken
+    manifest is ``ok: false, code: "bad_manifest"`` with no blocks. A project that is not on the
+    board or has no folder is ``not_a_project``; a folder that is gone is ``folder_missing`` —
+    both HTTP 200 with ``ok: false``. An empty or malformed ``project_id`` is HTTP 400. No
+    script runs on this read: a declared block with no cached result is ``missing``.
     """
     pid = _dashboard_project_id(project_id)
-    folder, refusal = _dashboard_folder(pid)
-    if refusal is not None or folder is None:
+    folders, refusal = _dashboard_folders(pid)
+    if refusal is not None or not folders:
         return refusal or _dashboard_refusal(pid, "not_a_project", f"Project {pid} has no folder.")
+    folder = folders[0]
     repo_payload = await _repo_read(folder)
     try:
-        return await asyncio.to_thread(_dashboard().read_dashboard, pid, str(folder), repo_payload)
+        return await asyncio.to_thread(_dashboard().read_dashboard, pid, str(folder), repo_payload,
+                                       [str(one) for one in folders])
     except Exception as exc:  # a broken cache or module never turns the page into a 500
         log.warning("project-command-center: dashboard read failed for %s: %s", pid, exc)
         return {"ok": False, "code": "upstream_error",
@@ -3637,19 +3697,20 @@ async def dashboard(project_id: Optional[str] = Query(
 
 @router.post("/dashboard/refresh")
 async def dashboard_refresh(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-    """Recompute the builtin dashboard blocks for ``{project_id}`` and return ``{ok, blocks}``.
+    """Recompute the dashboard blocks for ``{project_id}`` and return ``{ok, blocks}``.
 
-    Synchronous and idempotent; no command is taken from the body and no script runs in this
+    Synchronous and idempotent; no command is taken from the body and nothing runs in this
     slice. The same refusal codes as ``GET /dashboard`` apply, with HTTP 200 and ``ok: false``.
     """
     pid = _dashboard_project_id(payload.get("project_id"))
-    folder, refusal = _dashboard_folder(pid)
-    if refusal is not None or folder is None:
+    folders, refusal = _dashboard_folders(pid)
+    if refusal is not None or not folders:
         return refusal or _dashboard_refusal(pid, "not_a_project", f"Project {pid} has no folder.")
+    folder = folders[0]
     repo_payload = await _repo_read(folder)
     try:
         result = await asyncio.to_thread(_dashboard().read_dashboard, pid, str(folder),
-                                         repo_payload)
+                                         repo_payload, [str(one) for one in folders])
     except Exception as exc:
         log.warning("project-command-center: dashboard refresh failed for %s: %s", pid, exc)
         return {"ok": False, "code": "upstream_error", "blocks": [],

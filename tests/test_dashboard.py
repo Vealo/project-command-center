@@ -267,14 +267,200 @@ def main() -> int:
     check("neither git nor gates means no blocks",
           dashboard.builtin_blocks("p_none", str(plain), {"ok": False, "root": None}) == [])
 
+    # --- manifest (IMP-102) -------------------------------------------------
+    section("read_manifest: valid, defaults, warnings, bad shapes, absent")
+    mdir = SCRATCH / "manifest"
+    (mdir / ".hermes").mkdir(parents=True, exist_ok=True)
+    mfile = mdir / ".hermes" / "dashboard.toml"
+
+    def write_manifest(text: str) -> Path:
+        mfile.write_text(text, encoding="utf-8")
+        return mfile
+
+    absent = dashboard.read_manifest(str(mdir))
+    check("no manifest is ok with exists false and no error",
+          absent.get("ok") is True and absent.get("exists") is False
+          and absent.get("error") is None and absent.get("warnings") == []
+          and absent.get("data") is None, absent)
+
+    valid_manifest = (
+        'version = 1\n'
+        'extra_top = "ignored"\n\n'
+        '[refresh]\n'
+        'ttl = 900\n'
+        'timeout = 20\n\n'
+        '[[blocks]]\n'
+        'id = "verify"\n'
+        'title = "Gates"\n'
+        'kind = "metrics"\n'
+        'source = "script"\n'
+        'command = ["scripts/verify.sh", "--status"]\n'
+        'priority = 10\n'
+        'ttl = 300\n'
+        'timeout = 15\n'
+        'mystery = "x"\n\n'
+        '[[blocks]]\n'
+        'id = "next"\n'
+        'title = "What next"\n'
+        'kind = "markdown"\n'
+        'source = "skill"\n'
+        'skill = "project-dashboard"\n'
+        'priority = 50\n\n'
+        '[[blocks]]\n'
+        'id = "plain"\n'
+        'source = "builtin"\n'
+    )
+    write_manifest(valid_manifest)
+    parsed_manifest = dashboard.read_manifest(str(mdir))
+    mdata = parsed_manifest.get("data") or {}
+    mblocks = {block["id"]: block for block in mdata.get("blocks") or []}
+    check("a valid manifest is ok, exists, with a path and mtime",
+          parsed_manifest.get("ok") is True and parsed_manifest.get("exists") is True
+          and str(parsed_manifest.get("path")) == str(mfile.resolve())
+          and isinstance(parsed_manifest.get("mtime"), float), parsed_manifest.get("path"))
+    check("valid manifest blocks carry id/title/kind/source/priority/ttl",
+          set(mblocks) == {"verify", "next", "plain"}
+          and mblocks["verify"]["title"] == "Gates"
+          and mblocks["verify"]["source"] == "script"
+          and mblocks["verify"]["priority"] == 10 and mblocks["verify"]["ttl"] == 300
+          and mblocks["verify"]["command"] == ["scripts/verify.sh", "--status"],
+          mblocks.get("verify"))
+    check("ttl/timeout defaults come from [refresh], kind defaults to metrics",
+          mblocks["next"]["ttl"] == 900 and mblocks["next"]["timeout"] == 20
+          and mblocks["next"]["kind"] == "markdown" and mblocks["next"]["skill"] == "project-dashboard"
+          and mblocks["plain"]["kind"] == "metrics" and mblocks["plain"]["title"] == "plain"
+          and mblocks["plain"]["priority"] == 100, mblocks.get("plain"))
+    check("unknown top-level and block fields become warnings",
+          any("extra_top" in w for w in parsed_manifest.get("warnings", []))
+          and any("mystery" in w for w in parsed_manifest.get("warnings", [])),
+          parsed_manifest.get("warnings"))
+
+    def expect_bad(name: str, text: str, needle: str = "") -> None:
+        write_manifest(text)
+        result = dashboard.read_manifest(str(mdir))
+        text_error = str(result.get("error") or "")
+        check(name, result.get("ok") is False and result.get("code") == "bad_manifest"
+              and result.get("exists") is True and (not needle or needle in text_error)
+              and result.get("data") is None, text_error)
+
+    expect_bad("broken TOML is bad_manifest", "version = 1\n[[blocks]]\n", "")
+    expect_bad("missing version is bad_manifest", "[[blocks]]\nid = \"a\"\nsource = \"builtin\"\n",
+               "version")
+    expect_bad("version other than 1 is bad_manifest", "version = 2\n", "version")
+    expect_bad("unknown source is bad_manifest with the id",
+               'version = 1\n[[blocks]]\nid = "x"\nsource = "shell"\n', "x")
+    expect_bad("unknown kind is bad_manifest",
+               'version = 1\n[[blocks]]\nid = "k"\nsource = "skill"\nskill = "s"\nkind = "chart"\n',
+               "kind")
+    expect_bad("duplicate block id is bad_manifest",
+               'version = 1\n[[blocks]]\nid = "dup"\nsource = "builtin"\n'
+               '[[blocks]]\nid = "dup"\nsource = "builtin"\n', "dup")
+    expect_bad("script without command is bad_manifest with the id",
+               'version = 1\n[[blocks]]\nid = "s"\nsource = "script"\n', "s")
+    expect_bad("command on a non-script block is bad_manifest",
+               'version = 1\n[[blocks]]\nid = "k"\nsource = "skill"\nskill = "foo"\n'
+               'command = ["x.sh"]\n', "k")
+    expect_bad("a command path escaping the project is bad_manifest",
+               'version = 1\n[[blocks]]\nid = "esc"\nsource = "script"\n'
+               'command = ["../outside.sh"]\n', "outside")
+    expect_bad("an absolute command path is bad_manifest",
+               'version = 1\n[[blocks]]\nid = "abs"\nsource = "script"\n'
+               'command = ["/bin/echo"]\n', "relative")
+    expect_bad("missing block id is bad_manifest",
+               'version = 1\n[[blocks]]\nsource = "builtin"\n', "id")
+    expect_bad("timeout over 120 is bad_manifest",
+               'version = 1\n[[blocks]]\nid = "t"\nsource = "builtin"\ntimeout = 121\n', "timeout")
+    expect_bad("ttl of zero is bad_manifest",
+               'version = 1\n[[blocks]]\nid = "t"\nsource = "builtin"\nttl = 0\n', "ttl")
+    write_manifest("version = 1\n" + ("# " + "x" * 100 + "\n") * 400)
+    big = dashboard.read_manifest(str(mdir))
+    check("a manifest over 32 KiB is bad_manifest",
+          big.get("ok") is False and big.get("code") == "bad_manifest"
+          and "32 KiB" in str(big.get("error")), big.get("error"))
+
+    mfile.unlink()
+    outside_file = outside / "dashboard.toml"
+    outside_file.write_text("version = 1\n", encoding="utf-8")
+    mfile.symlink_to(outside_file)
+    linked = dashboard.read_manifest(str(mdir))
+    check("a manifest symlinked outside the project is bad_manifest",
+          linked.get("ok") is False and linked.get("code") == "bad_manifest", linked.get("error"))
+    mfile.unlink()
+
+    write_manifest(valid_manifest)
+    second = SCRATCH / "manifest_second"
+    (second / ".hermes").mkdir(parents=True, exist_ok=True)
+    found_second = dashboard.read_manifest([str(second), str(mdir)])
+    check("the manifest is searched in later project folders too",
+          found_second.get("ok") is True and found_second.get("exists") is True
+          and str(found_second.get("path")) == str(mfile.resolve()), found_second.get("path"))
+    first_manifest = second / ".hermes" / "dashboard.toml"
+    first_manifest.write_text('version = 1\n[[blocks]]\nid = "first"\nsource = "builtin"\n',
+                              encoding="utf-8")
+    preferred = dashboard.read_manifest([str(second), str(mdir)])
+    check("the first folder with a manifest wins",
+          str(preferred.get("path")) == str(first_manifest.resolve()), preferred.get("path"))
+
+    # --- merge_blocks -------------------------------------------------------
+    section("merge_blocks: priority, conflict rank, sort order")
+    builtin_git = {"id": "git", "source": "builtin", "priority": 100, "status": "ok",
+                   "result": {"v": 1}}
+    declared_git = {"id": "git", "source": "script", "priority": 50, "status": "missing"}
+    winner = dashboard.merge_blocks([builtin_git], [declared_git])
+    check("a smaller priority wins the id conflict",
+          len(winner) == 1 and winner[0]["source"] == "script", winner)
+    equal_script = {"id": "git", "source": "script", "priority": 100, "status": "missing"}
+    winner = dashboard.merge_blocks([builtin_git], [equal_script])
+    check("at equal priority script beats builtin",
+          winner[0]["source"] == "script", winner[0].get("source"))
+    equal_skill = {"id": "git", "source": "skill", "priority": 100, "status": "missing"}
+    winner = dashboard.merge_blocks([builtin_git], [equal_skill])
+    check("at equal priority builtin beats skill",
+          winner[0]["source"] == "builtin", winner[0].get("source"))
+    winner = dashboard.merge_blocks([equal_skill], [equal_script])
+    check("at equal priority script beats skill",
+          winner[0]["source"] == "script", winner[0].get("source"))
+    ordered = dashboard.merge_blocks(
+        [builtin_git],
+        [{"id": "zeta", "source": "builtin", "priority": 5},
+         {"id": "alpha", "source": "builtin", "priority": 5}])
+    check("blocks sort by priority, keeping declaration order on ties",
+          [block["id"] for block in ordered] == ["zeta", "alpha", "git"],
+          [block["id"] for block in ordered])
+
     # --- routes -------------------------------------------------------------
     section("routes: GET /dashboard, POST /dashboard/refresh, refusals")
     write_gates(repo, valid_gates)
+    mproj = SCRATCH / "mproj"
+    (mproj / "scripts").mkdir(parents=True)
+    mproj_script = mproj / "scripts" / "hello.sh"
+    mproj_script.write_text(
+        "#!/bin/sh\n"
+        f"touch {SCRATCH / 'mproj-ran'}\n"
+        "printf '%s\\n' '{\"v\":1,\"kind\":\"text\",\"data\":{\"text\":\"hi\"}}'\n",
+        encoding="utf-8")
+    mproj_script.chmod(0o755)
+    (mproj / ".hermes").mkdir(parents=True)
+    (mproj / ".hermes" / "dashboard.toml").write_text(
+        'version = 1\nnote = "ignored"\n\n'
+        '[[blocks]]\n'
+        'id = "hello"\n'
+        'title = "Hello"\n'
+        'kind = "text"\n'
+        'source = "script"\n'
+        'command = ["scripts/hello.sh"]\n'
+        'priority = 5\n',
+        encoding="utf-8")
+    mbadproj = SCRATCH / "mbadproj"
+    (mbadproj / ".hermes").mkdir(parents=True)
+    (mbadproj / ".hermes" / "dashboard.toml").write_text("version = [", encoding="utf-8")
     store.set_projects([
         {"id": "p_repo", "label": "Repo", "paths": [str(repo)]},
         {"id": "p_plain", "label": "Plain", "paths": [str(plain)]},
         {"id": "p_missing", "label": "Missing", "paths": [str(SCRATCH / "gone")]},
         {"id": "p_none", "label": "NoFolder", "paths": []},
+        {"id": "p_manifest", "label": "Manifest", "paths": [str(mproj)]},
+        {"id": "p_badmanifest", "label": "BadManifest", "paths": [str(mbadproj)]},
     ])
     app = FastAPI()
     app.include_router(api.router)
@@ -374,6 +560,73 @@ def main() -> int:
         response = client.post("/dashboard/refresh", json={"project_id": bad})
         check(f"POST /dashboard/refresh project_id={bad!r} is 400",
               response.status_code == 400, response.status_code)
+
+    # --- manifest routes (IMP-102) ------------------------------------------
+    section("routes: GET /dashboard/manifest, manifest in GET /dashboard")
+    response = client.get("/dashboard/manifest", params={"path": str(mproj)})
+    manifest_body = response.json()
+    check("GET /dashboard/manifest answers the parsed manifest",
+          response.status_code == 200 and manifest_body.get("ok") is True
+          and manifest_body.get("exists") is True
+          and isinstance(manifest_body.get("manifest"), dict)
+          and [block["id"] for block in manifest_body["manifest"].get("blocks", [])] == ["hello"]
+          and isinstance(manifest_body.get("warnings"), list)
+          and any("note" in w for w in manifest_body.get("warnings", [])),
+          manifest_body.get("warnings"))
+    response = client.get("/dashboard/manifest", params={"path": "relative/project"})
+    check("a relative manifest path is bad_path with HTTP 200",
+          response.status_code == 200 and response.json().get("ok") is False
+          and response.json().get("code") == "bad_path", response.json().get("code"))
+    response = client.get("/dashboard/manifest", params={"path": str(SCRATCH / "gone")})
+    check("a missing manifest folder is folder_missing",
+          response.status_code == 200 and response.json().get("code") == "folder_missing",
+          response.json().get("code"))
+    response = client.get("/dashboard/manifest", params={"path": str(mbadproj)})
+    check("a broken manifest is bad_manifest with exists true",
+          response.status_code == 200 and response.json().get("ok") is False
+          and response.json().get("code") == "bad_manifest"
+          and response.json().get("exists") is True, response.json().get("error"))
+    response = client.get("/dashboard/manifest", params={"path": str(plain)})
+    check("a folder without a manifest is ok with exists false",
+          response.status_code == 200 and response.json().get("ok") is True
+          and response.json().get("exists") is False
+          and response.json().get("manifest") is None, response.json())
+
+    marker_mproj = SCRATCH / "mproj-ran"
+    response = client.get("/dashboard", params={"project_id": "p_manifest"})
+    manifest_dash = response.json()
+    print(f"  manifest dashboard: {json.dumps(manifest_dash, ensure_ascii=False)}")
+    dash_blocks = {block["id"]: block for block in manifest_dash.get("blocks", [])}
+    check("GET /dashboard embeds manifest exists/path/mtime/warnings",
+          response.status_code == 200 and manifest_dash.get("ok") is True
+          and manifest_dash.get("manifest", {}).get("exists") is True
+          and manifest_dash["manifest"].get("path") == str(
+              (mproj / ".hermes" / "dashboard.toml").resolve())
+          and isinstance(manifest_dash["manifest"].get("mtime"), (int, float))
+          and isinstance(manifest_dash["manifest"].get("warnings"), list),
+          manifest_dash.get("manifest"))
+    check("a declared script block is merged as missing without a result",
+          dash_blocks.get("hello", {}).get("status") == "missing"
+          and dash_blocks.get("hello", {}).get("source") == "script"
+          and dash_blocks.get("hello", {}).get("kind") == "text"
+          and "result" not in dash_blocks.get("hello", {}), dash_blocks.get("hello"))
+    check("GET /dashboard does not run a declared script",
+          not marker_mproj.exists())
+
+    response = client.get("/dashboard", params={"project_id": "p_badmanifest"})
+    bad_dash = response.json()
+    check("a broken manifest makes GET /dashboard bad_manifest with no blocks",
+          response.status_code == 200 and bad_dash.get("ok") is False
+          and bad_dash.get("code") == "bad_manifest"
+          and bad_dash.get("blocks") == []
+          and bad_dash.get("manifest", {}).get("error"), bad_dash.get("error"))
+
+    cache_manifest = json.loads(dashboard.cache_path("p_manifest").read_text(encoding="utf-8"))
+    check("the cache records the manifest path and mtime",
+          cache_manifest.get("manifest", {}).get("path", "").endswith("dashboard.toml")
+          and isinstance(cache_manifest.get("manifest", {}).get("mtime"), (int, float))
+          and cache_manifest.get("blocks", {}).get("hello", {}).get("status") == "missing",
+          cache_manifest.get("manifest"))
 
     print(f"\n{len(FAILURES)} failure(s) in {time.monotonic() - started:.1f}s")
     if FAILURES:
