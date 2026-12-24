@@ -3,7 +3,7 @@ schema: roadmap/v1
 id: roadmap-2026-001-pcc-dashboard
 name: "Project Command Center: дашборды проектов — roadmap и волны реализации"
 type: roadmap
-version: 1.1.0
+version: 1.2.0
 status: active
 freeze: false
 date: 2026-12-24
@@ -104,6 +104,8 @@ relations:
   `plugin-data/dashboard/<project_id>.json`;
 - `node --check`, node-тесты, `test_dashboard.py`, `hermes plugins validate .` зелёные.
 
+**Статус (2026-12-24): реализовано.** IMP-2026-101 закрыт (`status: done`, `finalization_status: closed`, коммит `d3152e5`); evidence — `Finalization audit` в плане, `tests/test_dashboard.py`, `tests/dashboard_section.test.mjs`.
+
 **После волны:** открывает Волну 2 (манифест и скрипты).
 
 ### Волна 2 — Манифест и скрипты
@@ -130,6 +132,8 @@ relations:
   или таймаут — состояние блока, а не падение страницы;
 - UI рисует все пять `kind`, порядок по `priority`, бейдж `stale`, кнопку «Обновить» на блок;
 - `GET /dashboard/due` отдаёт `ttl`/`input`/`never`; после `refresh` — пуст.
+
+**Статус (2026-12-24): реализовано.** IMP-2026-102…105 закрыты (`status: done`, `finalization_status: closed`, коммиты `f10216a`, `df6a55a`, `fa08d5c`, `7503fb4`); итоговые гейты — node 302 / 301 pass / 1 fail (предсуществующий `graph_layout`), python-сьюты зелёные, `hermes plugins validate .` passed.
 
 **После волны:** открывает Волну 3 (skill-блоки и cron).
 

@@ -4,7 +4,7 @@ id: imp-2026-103-dashboard-script-blocks
 name: "Дашборд проекта: запуск script-блоков и JSON-конверт"
 type: imp
 version: 1.0.0
-status: ready
+status: done
 date: 2026-12-24
 author: Hermes
 tags: [dashboard, plugin, backend]
@@ -14,11 +14,11 @@ baseline_commit: b77a864
 wave: 2
 phases: 3
 phase_statuses:
-  P1: pending
-  P2: pending
-  P3: pending
-progress: 0/3
-finalization_status: pending
+  P1: done
+  P2: done
+  P3: done
+progress: 3/3
+finalization_status: closed
 ---
 
 # Дашборд проекта: запуск script-блоков и JSON-конверт
@@ -100,13 +100,17 @@ IMPD-01, IMPD-02.
 
 ## Definition of Done
 
-- [ ] AC-103-1…AC-103-6 подтверждены.
-- [ ] `docs/backend.md` описывает тело `POST /dashboard/refresh`.
-- [ ] Коммит `feat(dashboard): run declared script blocks and parse the envelope`.
+- [x] AC-103-1…AC-103-6 подтверждены.
+- [x] `docs/backend.md` описывает тело `POST /dashboard/refresh`.
+- [x] Коммит `feat(dashboard): run declared script blocks and parse the envelope`.
 
 ## Finalization audit
 
-Заполняется при закрытии.
+2026-12-24, выполнено (один коммит, ветка `feat/session-actions-and-providers`).
+
+- Коммит: `df6a55a` — feat(dashboard): run declared script blocks and parse the envelope.
+- Гейты: `python3 tests/test_dashboard.py` 0 failures (ok-конверт, ненулевой exit, таймаут, мусор в stdout, `bad_path`, лог-строки перед конвертом, лимиты, refresh с `block_id` и без, `runs[]` ≤ 50, команда из тела игнорируется); `hermes plugins validate .` passed.
+- Приёмка: оркестратор перезапустил гейты сам (не со слов исполнителя) — `node --test tests/*.test.mjs` 302 / 301 pass / 1 fail (предсуществующий `graph_layout`), python-сьюты зелёные, `hermes plugins validate .` passed.
 
 ## Closure
 

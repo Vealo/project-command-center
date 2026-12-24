@@ -4,7 +4,7 @@ id: imp-2026-105-dashboard-freshness
 name: "Дашборд проекта: свежесть — TTL, input_hash, stale и /dashboard/due"
 type: imp
 version: 1.0.0
-status: ready
+status: done
 date: 2026-12-24
 author: Hermes
 tags: [dashboard, plugin, backend, ui]
@@ -14,11 +14,11 @@ baseline_commit: b77a864
 wave: 2
 phases: 3
 phase_statuses:
-  P1: pending
-  P2: pending
-  P3: pending
-progress: 0/3
-finalization_status: pending
+  P1: done
+  P2: done
+  P3: done
+progress: 3/3
+finalization_status: closed
 ---
 
 # Дашборд проекта: свежесть — TTL, input_hash, stale и /dashboard/due
@@ -90,13 +90,17 @@ IMPD-01, IMPD-03 (кеш со `status`/`updated_at`/`input_hash`), IMPD-04 (ка
 
 ## Definition of Done
 
-- [ ] AC-105-1…AC-105-5 подтверждены.
-- [ ] `docs/backend.md` описывает `/dashboard/due`.
-- [ ] Коммит `feat(dashboard): ttl, input hash, stale badge and /dashboard/due`.
+- [x] AC-105-1…AC-105-5 подтверждены.
+- [x] `docs/backend.md` описывает `/dashboard/due`.
+- [x] Коммит `feat(dashboard): ttl, input hash, stale badge and /dashboard/due`.
 
 ## Finalization audit
 
-Заполняется при закрытии.
+2026-12-24, выполнено (один коммит, ветка `feat/session-actions-and-providers`).
+
+- Коммит: `7503fb4` — feat(dashboard): ttl, input hash, stale badge and /dashboard/due.
+- Гейты: `python3 tests/test_dashboard.py` 0 failures (ttl-граница, смена HEAD через реальный коммит, смена mtime манифеста, `due` до/после refresh, `stale` не пишется в кеш); `node --test tests/*.test.mjs` 302 / 301 pass / 1 fail (предсуществующий `graph_layout`); `hermes plugins validate .` passed.
+- Приёмка: оркестратор перезапустил гейты сам (не со слов исполнителя) — `node --test tests/*.test.mjs` 302 / 301 pass / 1 fail (предсуществующий `graph_layout`), python-сьюты зелёные, `hermes plugins validate .` passed.
 
 ## Closure
 

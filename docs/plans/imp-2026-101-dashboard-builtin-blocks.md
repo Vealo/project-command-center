@@ -4,7 +4,7 @@ id: imp-2026-101-dashboard-builtin-blocks
 name: "Дашборд проекта: builtin-блоки git и gates"
 type: imp
 version: 1.0.0
-status: ready
+status: done
 date: 2026-12-24
 author: Hermes
 tags: [dashboard, plugin, backend, ui]
@@ -14,11 +14,11 @@ baseline_commit: b77a864
 wave: 1
 phases: 3
 phase_statuses:
-  P1: pending
-  P2: pending
-  P3: pending
-progress: 0/3
-finalization_status: pending
+  P1: done
+  P2: done
+  P3: done
+progress: 3/3
+finalization_status: closed
 ---
 
 # Дашборд проекта: builtin-блоки git и gates
@@ -111,15 +111,18 @@ finalization_status: pending
 
 ## Definition of Done
 
-- [ ] AC-101-1…AC-101-5 подтверждены выводом команд.
-- [ ] `tests/test_dashboard.py` и `tests/dashboard_section.test.mjs` зарегистрированы в `Makefile`.
-- [ ] `docs/backend.md` описывает `GET /dashboard` и `POST /dashboard/refresh`.
-- [ ] Коммит `feat(dashboard): builtin git and gates blocks on the project page`.
+- [x] AC-101-1…AC-101-5 подтверждены выводом команд.
+- [x] `tests/test_dashboard.py` и `tests/dashboard_section.test.mjs` зарегистрированы в `Makefile`.
+- [x] `docs/backend.md` описывает `GET /dashboard` и `POST /dashboard/refresh`.
+- [x] Коммит `feat(dashboard): builtin git and gates blocks on the project page`.
 
 ## Finalization audit
 
-Заполняется при закрытии: таблица гейтов с числами, что не доказано (например, живой скриншот
-в окне Desktop, если его не сняли), ссылка на коммит.
+2026-12-24, выполнено (один коммит, ветка `feat/session-actions-and-providers`).
+
+- Коммит: `d3152e5` — feat(dashboard): builtin git and gates blocks on the project page.
+- Гейты: node --check OK; node --test 295 tests / 294 pass / 1 fail (предсуществующий `graph_layout`); `python3 tests/test_dashboard.py` 0 failures; `test_session_actions.py` ok; `test_providers.py` 0; `hermes plugins validate .` passed.
+- Приёмка: оркестратор перезапустил гейты сам (не со слов исполнителя) — `node --test tests/*.test.mjs` 302 / 301 pass / 1 fail (предсуществующий `graph_layout`), python-сьюты зелёные, `hermes plugins validate .` passed.
 
 ## Closure
 

@@ -4,7 +4,7 @@ id: imp-2026-102-dashboard-manifest
 name: "Дашборд проекта: манифест .hermes/dashboard.toml"
 type: imp
 version: 1.0.0
-status: ready
+status: done
 date: 2026-12-24
 author: Hermes
 tags: [dashboard, plugin, backend]
@@ -14,11 +14,11 @@ baseline_commit: b77a864
 wave: 2
 phases: 3
 phase_statuses:
-  P1: pending
-  P2: pending
-  P3: pending
-progress: 0/3
-finalization_status: pending
+  P1: done
+  P2: done
+  P3: done
+progress: 3/3
+finalization_status: closed
 ---
 
 # Дашборд проекта: манифест `.hermes/dashboard.toml`
@@ -97,13 +97,17 @@ IMPD-01 (кеш и `GET /dashboard`, куда манифест встраива�
 
 ## Definition of Done
 
-- [ ] AC-102-1…AC-102-5 подтверждены.
-- [ ] `docs/backend.md` описывает `/dashboard/manifest`.
-- [ ] Коммит `feat(dashboard): read and validate .hermes/dashboard.toml`.
+- [x] AC-102-1…AC-102-5 подтверждены.
+- [x] `docs/backend.md` описывает `/dashboard/manifest`.
+- [x] Коммит `feat(dashboard): read and validate .hermes/dashboard.toml`.
 
 ## Finalization audit
 
-Заполняется при закрытии (гейты, числа, что не доказано).
+2026-12-24, выполнено (один коммит, ветка `feat/session-actions-and-providers`).
+
+- Коммит: `f10216a` — feat(dashboard): read the .hermes/dashboard.toml manifest.
+- Гейты: `python3 tests/test_dashboard.py` 0 failures (манифест: валидный/битый TOML, неизвестный kind/source, дубль id, priority/конфликт, warnings, отсутствие файла, путь наружу); `hermes plugins validate .` passed.
+- Приёмка: оркестратор перезапустил гейты сам (не со слов исполнителя) — `node --test tests/*.test.mjs` 302 / 301 pass / 1 fail (предсуществующий `graph_layout`), python-сьюты зелёные, `hermes plugins validate .` passed.
 
 ## Closure
 

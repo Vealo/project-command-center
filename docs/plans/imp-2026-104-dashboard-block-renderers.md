@@ -4,7 +4,7 @@ id: imp-2026-104-dashboard-block-renderers
 name: "Дашборд проекта: рендеры блоков table / list / text / markdown"
 type: imp
 version: 1.0.0
-status: ready
+status: done
 date: 2026-12-24
 author: Hermes
 tags: [dashboard, plugin, ui]
@@ -14,10 +14,10 @@ baseline_commit: b77a864
 wave: 2
 phases: 2
 phase_statuses:
-  P1: pending
-  P2: pending
-progress: 0/2
-finalization_status: pending
+  P1: done
+  P2: done
+progress: 2/2
+finalization_status: closed
 ---
 
 # Дашборд проекта: рендеры блоков table / list / text / markdown
@@ -81,12 +81,16 @@ IMPD-01 (карточка блока), IMPD-03 (данные конверта).
 
 ## Definition of Done
 
-- [ ] AC-104-1…AC-104-5 подтверждены.
-- [ ] Коммит `feat(dashboard): render table, list, text and markdown blocks`.
+- [x] AC-104-1…AC-104-5 подтверждены.
+- [x] Коммит `feat(dashboard): render table, list, text and markdown blocks`.
 
 ## Finalization audit
 
-Заполняется при закрытии (скриншот/замер DOM: таблица и markdown в реальном окне).
+2026-12-24, выполнено (один коммит, ветка `feat/session-actions-and-providers`).
+
+- Коммит: `fa08d5c` — feat(dashboard): render table, list, text and markdown blocks.
+- Гейты: `node --check desktop/plugin.js` OK; `node --test tests/dashboard_section.test.mjs` 12/12; полный node-сьют 300 / 299 pass / 1 fail (предсуществующий `graph_layout`); в новых стилях нет hex/rgb, новых импортов нет.
+- Приёмка: оркестратор перезапустил гейты сам (не со слов исполнителя) — `node --test tests/*.test.mjs` 302 / 301 pass / 1 fail (предсуществующий `graph_layout`), python-сьюты зелёные, `hermes plugins validate .` passed.
 
 ## Closure
 
